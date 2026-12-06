@@ -62,10 +62,34 @@ Run the basic monitoring interface:
 ./wtfcalls.py
 ```
 
+`wtfcalls.py` uses the virtual environment (`.venv` or `venv`) next to it automatically when
+the required packages are not installed system wide, so `./wtfcalls.py` and `sudo ./wtfcalls.py`
+work without activating it first. Run it as root to see the connections of all users' processes.
+
+### Keys
+
+| Key | Action |
+| --- | --- |
+| `/` | Search (terms are combined with AND; `Tab` completes, `Enter` applies, empty input clears) |
+| `Ctrl+L` | Clear search |
+| `Space` | Freeze / unfreeze the display |
+| `r` | Refresh now (also unfreezes) |
+| `R` | Reset: forget history, traffic and DNS cache |
+| `q`, `Esc`, `Ctrl+C` | Quit |
+
+Search terms: process name fragment, PID or port number, IP or hostname fragment,
+`new` / `active` / `closed`, `normal` / `trusted` / `suspicious` / `malicious`, `inbound` / `outbound`,
+or with a prefix: `pid:` `port:` `ip:` `ipv4:` `ipv6:` `host:` `name:`.
+
+### Traffic columns
+
+`In` / `Out` show real per-socket byte counters (Linux: `ss`, macOS: `nettop`). Sockets without
+counters (for example UDP on Linux) show `-`. Nothing is estimated.
+
 ### Command Line Options
 
 ```
-usage: wtfcalls.py [-h] [-4] [-6] [-d SEC] [-n SEC] [-i] [-p SEC] [-c CONFIG] [-e {csv,json,yaml}] [-o EXPORT_FILE] [-a EXPORT_ALERTS] [-q] [-fp FILTER_PROCESS] [-fn FILTER_NAME]
+usage: wtfcalls.py [-h] [-4 | -6] [-d SEC] [-n SEC] [-i] [-p SEC] [-c CONFIG] [-e {csv,json,yaml}] [-o EXPORT_FILE] [-a EXPORT_ALERTS] [-q] [-fp FILTER_PROCESS] [-fn FILTER_NAME]
                    [-ft FILTER_PORT] [-fi FILTER_IP] [-fa FILTER_ALERT [FILTER_ALERT ...]] [-fc {in,out}] [--debug]
 
 wtfcalls: Interactive Network Connection Monitor
@@ -78,36 +102,47 @@ options:
   -n, --delay-new SEC                     Seconds to highlight new connections (default: 10)
   -i, --show-ip                           Disable DNS resolution (show raw IPs only) (default: False)
   -p, --poll-interval SEC                 Seconds between connection polls (default: 1.0)
-  -c, --config CONFIG                     Path to configuration file (JSON or YAML) (default: None)
-  -e, --export-format {csv,json,yaml}     Export format for connection data (default: None)
-  -o, --export-file EXPORT_FILE           Filename for exported connection data (default: None)
-  -a, --export-alerts EXPORT_ALERTS       Filename for exported security alerts (default: None)
-  -q, --quiet                             Suppress console warnings and only show the table (default: False)
+  -c, --config CONFIG                     Path to security configuration file (JSON or YAML) (default: None)
+  -e, --export-format {csv,json,yaml}     Export format for connection data (requires -o) (default: None)
+  -o, --export-file EXPORT_FILE           Export the current connections to this file and exit (requires -e) (default: None)
+  -a, --export-alerts EXPORT_ALERTS       Export the current security alerts to this file (.json or .yaml) and exit (default: None)
+  -q, --quiet                             Do not print status messages in export mode (default: False)
   -fp, --filter-process FILTER_PROCESS    Filter connections by process IDs (comma-separated, supports ranges, e.g. "1-500,3330") (default: None)
   -fn, --filter-name FILTER_NAME          Filter connections by program names (comma-separated) (default: None)
   -ft, --filter-port FILTER_PORT          Filter connections by remote ports (comma-separated, supports ranges, e.g. "80,443,8000-8999") (default: None)
   -fi, --filter-ip FILTER_IP              Filter connections by remote IP addresses (comma-separated, supports CIDR notation, e.g. "192.168.1.0/24,10.0.0.1") (default: None)
   -fa, --filter-alert FILTER_ALERT [FILTER_ALERT ...]
-                                          Filter connections by alert type (e.g., suspicious malicious trusted) (default: None)
+                                          Filter connections by alert type (normal, trusted, suspicious, malicious) (default: None)
   -fc, --filter-connection {in,out}       Filter connections by direction (in=inbound, out=outbound) (default: None)
-  --debug                                 Show debug window for troubleshooting (default: False)
+  --debug                                 Show debug window and write debug messages to wtfcalls.log (default: False)
 ```
+
+Filters also apply to the export modes (`-e`/`-o`, `-a`). Invalid filter values are reported as errors.
 
 ## Project Structure
 
 ```
 wtfcalls/
-├── wtfcalls.py                   # Main executable file
+├── wtfcalls.py                   # Main executable: arguments, export modes, TUI start
+├── wtfcalls_tui.py               # TUI interface (Textual)
+├── tracker.py                    # Connection state: new / active / closed
+├── filters.py                    # Command-line filters and search matching
 ├── connection.py                 # Connection class definitions
 ├── collector.py                  # Connection collection methods
 ├── dns_resolver.py               # DNS resolution handling
-├── table.py                      # Table display handling
-├── logger.py                     # Logging functions
 ├── traffic.py                    # Traffic monitoring
 ├── security.py                   # Security monitoring
-├── wtfcalls_tui.py               # TUI interface
-└── config/
-    └── default_security.yaml     # Default security rules
+├── utils.py                      # Export functions
+├── logger.py                     # Syslog logging (currently unused)
+├── default_security.yaml         # Example security rules
+└── tests/                        # pytest suite
+```
+
+## Tests
+
+```bash
+pip install pytest
+python -m pytest tests
 ```
 
 ## Security Features
@@ -142,10 +177,16 @@ custom_rules:
     exceptions: ["torrent", "bittorrent"]
 ```
 
+Rule conditions are expressions over `conn` (`conn.pid`, `conn.process_name`, `conn.lip`, `conn.lp`,
+`conn.rip`, `conn.rp`, `conn.direction`, `conn.bytes_sent`, `conn.bytes_received`). Only comparisons,
+arithmetic, `and`/`or`/`not`, `in`, lists, `len`/`str`/`int`/`abs`/`min`/`max` and the string methods
+`lower`/`upper`/`strip`/`startswith`/`endswith` are allowed; anything else is rejected with a warning in
+`wtfcalls.log`.
+
 Run with the security configuration:
 
 ```bash
-./wtfcalls.py --security-config security_config.yaml
+./wtfcalls.py --config security_config.yaml
 ```
 
 ## License

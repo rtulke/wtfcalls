@@ -42,7 +42,7 @@ wtfcalls = "wtfcalls:main"
 
 [tool.setuptools]
 # Flat layout: the modules live in the repository root
-py-modules = ["wtfcalls", "wtfcalls_tui", "tracker", "filters", "connection", "collector", "dns_resolver", "logger", "traffic", "security", "utils"]
+py-modules = ["wtfcalls", "wtfcalls_tui", "tracker", "filters", "process_control", "connection", "collector", "dns_resolver", "logger", "traffic", "security", "utils"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

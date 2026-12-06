@@ -484,3 +484,36 @@ def test_traffic_rate(monkeypatch):
         monitor.update({conn.key: conn})
         clock[0] += 2.0
     assert (conn.rate_sent, conn.rate_received) == (500.0, 2000.0)
+
+
+def test_process_control_guards():
+    import os
+    import signal
+    import subprocess
+    import sys
+    import time
+    from process_control import ProcessControlError, resolve_target, signal_target
+
+    for pid in (0, -1, None, 1, os.getpid()):
+        with pytest.raises(ProcessControlError):
+            resolve_target(pid)
+
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+    try:
+        # The connection was seen long before this process started: PID was reused
+        with pytest.raises(ProcessControlError, match="different, newer process"):
+            resolve_target(proc.pid, connection_first_seen=time.time() - 3600)
+
+        target = resolve_target(proc.pid, connection_first_seen=time.time())
+        assert target.pid == proc.pid
+        assert signal_target(target) == "SIGTERM"
+        assert proc.wait(timeout=5) == -signal.SIGTERM
+
+        with pytest.raises(ProcessControlError, match="already exited"):
+            signal_target(target, force=True)
+        with pytest.raises(ProcessControlError, match="no longer exists"):
+            resolve_target(proc.pid)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()

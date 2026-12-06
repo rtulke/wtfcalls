@@ -336,3 +336,84 @@ def test_detail_dialog_sort_rates_export(tmp_path):
             assert len(files) == 1
             assert [c["process_name"] for c in json.load(open(files[0]))] == ["ssh"]
     run(scenario())
+
+
+def _spawn_sleeper():
+    import subprocess
+    import sys
+    return subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+
+
+def _wait_exit(proc, timeout=5):
+    import subprocess
+    try:
+        return proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return None
+
+
+def test_kill_process_flow():
+    import signal
+    from wtfcalls_tui import KillModal
+
+    async def scenario():
+        victim, survivor = _spawn_sleeper(), _spawn_sleeper()
+        try:
+            specs = [dict(pid=victim.pid, name="aaa-victim", lp=50001, rp=443),
+                     dict(pid=victim.pid, name="aaa-victim", lp=50002, rp=443),
+                     dict(pid=survivor.pid, name="bbb-survivor", lp=50003, rp=443),
+                     dict(pid=0, name="<Unknown>", lp=50004, rp=443)]
+            app, _, _ = make_app(specs)
+            async with app.run_test(size=(140, 30)) as pilot:
+                await settle(pilot)
+
+                # Row without a known PID: explained, no dialog
+                await pilot.press("k")
+                await pilot.pause()
+                assert not isinstance(app.screen, KillModal)
+                assert "owning process is unknown" in app.status_display.text
+
+                # Cancel paths send nothing
+                await pilot.press("down", "k")
+                await pilot.pause()
+                assert isinstance(app.screen, KillModal)
+                assert "2 shown for this process" in app.screen.message().plain
+                await pilot.press("k", "enter", "x", "n")   # stray keys must not confirm
+                await pilot.pause()
+                assert not isinstance(app.screen, KillModal)
+                await pilot.press("k", "escape")
+                await pilot.pause()
+                assert app.is_running and victim.poll() is None
+
+                # y = SIGTERM
+                await pilot.press("k", "y")
+                await pilot.pause()
+                assert _wait_exit(victim) == -signal.SIGTERM
+                assert f"Sent SIGTERM to" in app.status_display.text
+                assert survivor.poll() is None
+
+                # Process already gone: reported, nothing else touched
+                await pilot.press("k")
+                await pilot.pause()
+                assert not isinstance(app.screen, KillModal)
+                assert "no longer exists" in app.status_display.text
+
+                # K = SIGKILL
+                await pilot.press("down", "down", "k")
+                await pilot.pause()
+                assert isinstance(app.screen, KillModal)
+                await pilot.press("K")
+                await pilot.pause()
+                assert _wait_exit(survivor) == -signal.SIGKILL
+
+                # Disabled mode (demo)
+                app.allow_kill = False
+                await pilot.press("k")
+                await pilot.pause()
+                assert "disabled" in app.status_display.text
+        finally:
+            for proc in (victim, survivor):
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait()
+    run(scenario())

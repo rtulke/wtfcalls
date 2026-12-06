@@ -22,6 +22,7 @@ from textual.widgets.option_list import Option
 
 from dns_resolver import DNSResolver
 from filters import ConnectionFilter, security_label
+from process_control import ProcessControlError, ProcessTarget, resolve_target, signal_target
 from tracker import STATUS_CLOSED, STATUS_NEW, ConnectionTracker
 from utils import ExportError, export_connections
 
@@ -375,6 +376,70 @@ class DetailModal(ModalScreen):
         self.dismiss(None)
 
 
+class KillModal(ModalScreen):
+    """
+    Confirmation before signalling a process. Dismisses with "term", "kill"
+    or None (cancelled). Nothing is sent without an explicit y or K.
+    """
+
+    CSS = """
+    KillModal {
+        align: center middle;
+    }
+
+    #kill_dialog {
+        width: 72;
+        max-width: 100%;
+        height: auto;
+        max-height: 100%;
+        border: solid $error;
+        background: $surface;
+        padding: 0 1;
+    }
+    """
+
+    BINDINGS = [
+        Binding("y", "confirm('term')", "Terminate"),
+        Binding("K", "confirm('kill')", "Force kill"),
+        Binding("n", "cancel", "Cancel"),
+        Binding("escape", "cancel", "Cancel", show=False),
+    ]
+
+    def __init__(self, target: ProcessTarget, connection_count: int):
+        super().__init__()
+        self.target = target
+        self.connection_count = connection_count
+
+    def message(self) -> Text:
+        text = Text()
+        text.append("Terminate process?\n\n", style="bold")
+        text.append(f"{'Process':<13}", style="bold")
+        text.append(f"{self.target.name}\n")
+        text.append(f"{'PID':<13}", style="bold")
+        text.append(f"{self.target.pid}\n")
+        text.append(f"{'Owner':<13}", style="bold")
+        text.append(f"{self.target.username}\n")
+        text.append(f"{'Connections':<13}", style="bold")
+        text.append(f"{self.connection_count} shown for this process\n\n")
+        text.append("y", style="bold")
+        text.append("  terminate (SIGTERM, lets the process clean up)\n")
+        text.append("K", style="bold")
+        text.append("  force kill (SIGKILL, shift+k)\n")
+        text.append("n", style="bold")
+        text.append(" / Esc  cancel")
+        return text
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="kill_dialog"):
+            yield Static(self.message(), id="kill_text")
+
+    def action_confirm(self, how: str) -> None:
+        self.dismiss(how)
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
 class ConnectionTable(DataTable):
     """Connection list that keeps cursor and scroll position across updates"""
 
@@ -531,11 +596,13 @@ class WTFCallsApp(App):
         Binding("s", "cycle_sort", "Sort"),
         Binding("t", "toggle_rates", "Total/Rate"),
         Binding("e", "export", "Export"),
+        Binding("k", "kill_process", "Kill"),
     ]
 
     def __init__(self, config: dict, tracker: Optional[ConnectionTracker] = None,
                  conn_filter: Optional[ConnectionFilter] = None,
-                 dns_resolver: Optional[DNSResolver] = None, **kwargs):
+                 dns_resolver: Optional[DNSResolver] = None,
+                 allow_kill: bool = True, **kwargs):
         super().__init__(**kwargs)
         self.config = config
         self.refresh_interval = max(0.1, float(config.get('poll_interval') or 1.0))
@@ -548,6 +615,8 @@ class WTFCallsApp(App):
         self.frozen = False
         self.frozen_timestamp: Optional[float] = None
         self.current_search_filter = ""
+        # False when the connections are not real (demo): PIDs must not be signalled
+        self.allow_kill = allow_kill
 
         self._poll_lock = asyncio.Lock()
         self._error = ""
@@ -803,3 +872,37 @@ class WTFCallsApp(App):
         if row is None or len(self.screen_stack) > 1:
             return  # unknown row, or a dialog is already open
         self.push_screen(DetailModal(row.conn, row.status, self.dns_resolver.resolve(row.conn.rip)))
+
+    def action_kill_process(self) -> None:
+        """Ask for confirmation, then signal the process of the selected connection"""
+        if len(self.screen_stack) > 1 or not self.connection_table:
+            return
+        if not self.allow_kill:
+            self.flash("Kill is disabled in this mode", 3.0)
+            return
+        row = self._rows.get(self.connection_table.cursor_key() or "")
+        if row is None:
+            self.flash("No connection selected")
+            return
+        conn = row.conn
+        try:
+            target = resolve_target(conn.pid, getattr(conn, 'first_seen', None))
+        except ProcessControlError as exc:
+            self.flash(str(exc), 5.0)
+            return
+
+        count = sum(1 for other in self._rows.values() if other.conn.pid == conn.pid)
+
+        def on_choice(choice: Optional[str]) -> None:
+            if choice not in ("term", "kill"):
+                return
+            try:
+                sent = signal_target(target, force=(choice == "kill"))
+            except ProcessControlError as exc:
+                logger.warning("%s", exc)
+                self.flash(str(exc), 5.0)
+                return
+            logger.info("Sent %s to %s on user request", sent, target.describe())
+            self.flash(f"Sent {sent} to {target.describe()}", 5.0)
+
+        self.push_screen(KillModal(target, count), on_choice)

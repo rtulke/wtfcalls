@@ -3,15 +3,18 @@
 """
 security.py – Security monitoring and threat intelligence with persistent suspicious status
 """
+import ast
 import os
 import re
 import json
 import time
 import logging
-from typing import Dict, List, Tuple, Set
+import ipaddress
+from typing import Callable, Dict, List, Set
 
-# Setup custom logger instead of using root logger
 logger = logging.getLogger("wtfcalls.security")
+
+SECURITY_LOG_FILE = "wtfcalls_security.log"
 
 # Check for optional dependencies
 try:
@@ -20,11 +23,64 @@ try:
 except ImportError:
     yaml_available = False
 
-try:
-    import ipaddress
-    ipaddress_available = True
-except ImportError:
-    ipaddress_available = False
+
+class SecurityConfigError(Exception):
+    """The security configuration file is missing or cannot be used"""
+
+
+# --- custom rule conditions -------------------------------------------------
+# Conditions from the config file are Python expressions over `conn`.
+# They are validated against a whitelist before being compiled, so a config
+# file cannot run arbitrary code.
+_ALLOWED_NODES = (
+    ast.Expression, ast.BoolOp, ast.And, ast.Or, ast.UnaryOp, ast.Not, ast.USub,
+    ast.BinOp, ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv, ast.Mod,
+    ast.Compare, ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE,
+    ast.In, ast.NotIn, ast.Is, ast.IsNot,
+    ast.IfExp, ast.Constant, ast.Name, ast.Load, ast.Attribute, ast.Call,
+    ast.List, ast.Tuple, ast.Set,
+)
+_ALLOWED_METHODS = {'lower', 'upper', 'strip', 'startswith', 'endswith'}
+_ALLOWED_FUNCTIONS = {'len': len, 'str': str, 'int': int, 'abs': abs, 'min': min, 'max': max}
+
+
+def compile_condition(expression: str) -> Callable:
+    """
+    Turn a rule condition like "conn.rp > 50000" into a function of conn.
+    Raises ValueError if the expression uses anything outside the whitelist.
+    """
+    if not isinstance(expression, str) or not expression.strip():
+        raise ValueError("condition must be a non-empty string")
+    try:
+        tree = ast.parse(expression.strip(), mode='eval')
+    except SyntaxError as exc:
+        raise ValueError(f"syntax error: {exc.msg}") from None
+
+    for node in ast.walk(tree):
+        if not isinstance(node, _ALLOWED_NODES):
+            raise ValueError(f"{type(node).__name__} is not allowed in conditions")
+        if isinstance(node, ast.Name) and node.id != 'conn' and node.id not in _ALLOWED_FUNCTIONS:
+            raise ValueError(f"unknown name '{node.id}' (only 'conn' is available)")
+        if isinstance(node, ast.Attribute) and node.attr.startswith('_'):
+            raise ValueError(f"attribute '{node.attr}' is not allowed")
+        if isinstance(node, ast.Call):
+            func = node.func
+            ok = ((isinstance(func, ast.Name) and func.id in _ALLOWED_FUNCTIONS) or
+                  (isinstance(func, ast.Attribute) and func.attr in _ALLOWED_METHODS))
+            if not ok or node.keywords:
+                raise ValueError("only len/str/int/abs/min/max and the string methods "
+                                 "lower/upper/strip/startswith/endswith may be called")
+
+    code = compile(tree, '<rule condition>', 'eval')
+    env = {'__builtins__': {}, **_ALLOWED_FUNCTIONS}
+    return lambda conn: bool(eval(code, env, {'conn': conn}))
+
+
+# Interpreters and shells: a bare one of these talking to the network is unusual
+_SUBPROCESS_PATTERN = re.compile(
+    r'^(sh|bash|dash|zsh|ksh|fish|python[0-9.]*|perl|ruby|node|'
+    r'cmd\.exe|powershell\.exe|wscript\.exe|cscript\.exe)$'
+)
 
 
 class ThreatIntelligence:
@@ -38,16 +94,13 @@ class ThreatIntelligence:
         self.trusted_connections = set()  # (process, remote_ip) pairs that are trusted
         self.rules = []
         
-        # Keep track of previously analyzed connections
-        self.suspicious_keys = set()  # Store keys of connections that were previously marked suspicious
-        
         # Load default rules
         self._load_default_rules()
-        
+
         # Load custom rules if provided
-        if config_path and os.path.exists(config_path):
+        if config_path:
             self._load_custom_rules(config_path)
-    
+
     def _load_default_rules(self) -> None:
         """Load default security rules"""
         # Suspicious ports (commonly used by malware)
@@ -96,7 +149,7 @@ class ThreatIntelligence:
             {
                 'name': 'High data volume',
                 'description': 'Unusually high data volume for process type',
-                'condition': lambda conn: hasattr(conn, 'bytes_sent') and conn.bytes_sent > 10000000,
+                'condition': lambda conn: (getattr(conn, 'bytes_sent', 0) or 0) > 10000000,
                 'threat_level': 1
             },
             {
@@ -108,97 +161,81 @@ class ThreatIntelligence:
         ]
     
     def _load_custom_rules(self, config_path: str) -> None:
-        """Load custom rules from configuration file"""
+        """
+        Load custom rules from a YAML or JSON configuration file.
+        Raises SecurityConfigError if the file cannot be read or parsed;
+        individual broken entries are skipped with a warning.
+        """
+        lower = config_path.lower()
         try:
-            with open(config_path, 'r') as f:
-                if config_path.endswith('.yaml') or config_path.endswith('.yml'):
-                    if yaml_available:
-                        config = yaml.safe_load(f)
-                    else:
-                        logger.warning("PyYAML ist erforderlich für YAML-Konfigurationsdateien")
-                        return
-                elif config_path.endswith('.json'):
+            with open(config_path, 'r', encoding='utf-8') as f:
+                if lower.endswith(('.yaml', '.yml')):
+                    if not yaml_available:
+                        raise SecurityConfigError("PyYAML is required for YAML configuration files")
+                    config = yaml.safe_load(f)
+                elif lower.endswith('.json'):
                     config = json.load(f)
                 else:
-                    logger.warning(f"Nicht unterstütztes Konfigurationsformat: {config_path}")
-                    return
-            
-            # Load malicious IPs
-            if 'malicious_ips' in config:
-                self.known_malicious_ips.update(set(config['malicious_ips']))
-            
-            # Load suspicious ports
-            if 'suspicious_ports' in config:
-                self.suspicious_ports.update(set(config['suspicious_ports']))
-            
-            # Load trusted processes
-            if 'trusted_processes' in config:
-                self.trusted_processes.update(set(config['trusted_processes']))
-            
-            # Load trusted connections
-            if 'trusted_connections' in config:
-                for tc in config['trusted_connections']:
-                    if 'process' in tc and 'ip' in tc:
-                        self.trusted_connections.add((tc['process'], tc['ip']))
-            
-            # Load custom rules
-            if 'custom_rules' in config:
-                for rule in config['custom_rules']:
-                    if 'name' in rule and 'condition' in rule and 'threat_level' in rule:
-                        # Parse condition string into a lambda
-                        try:
-                            condition_str = rule['condition']
-                            # Convert to an actual lambda function
-                            # Warning: Security risk if config file is not trusted
-                            condition_func = eval(f"lambda conn: {condition_str}")
-                            
-                            self.rules.append({
-                                'name': rule['name'],
-                                'description': rule.get('description', ''),
-                                'condition': condition_func,
-                                'threat_level': int(rule['threat_level']),
-                                'exceptions': rule.get('exceptions', [])
-                            })
-                        except Exception as e:
-                            logger.warning(f"Fehler beim Parsen der Regelbedingung: {str(e)}")
-        
-        except Exception as e:
-            logger.warning(f"Fehler beim Laden der Sicherheitskonfiguration: {str(e)}")
-    
-    def _is_private_ip(self, ip: str) -> bool:
-        """Check if IP address is in private range"""
-        if not ipaddress_available:
-            # Fallback wenn ipaddress-Modul nicht verfügbar ist
-            private_ranges = [
-                ('10.0.0.0', '10.255.255.255'),
-                ('172.16.0.0', '172.31.255.255'),
-                ('192.168.0.0', '192.168.255.255'),
-                ('127.0.0.0', '127.255.255.255')
-            ]
-            
-            # Einfache IP-zu-Integer-Konvertierung
-            def ip_to_int(ip_str):
-                try:
-                    octets = ip_str.split('.')
-                    if len(octets) != 4:
-                        return 0
-                    return sum(int(octet) << (24 - 8 * i) for i, octet in enumerate(octets))
-                except:
-                    return 0
-            
-            ip_int = ip_to_int(ip)
-            
-            # Prüfen, ob in einem privaten Bereich
-            for start, end in private_ranges:
-                if ip_to_int(start) <= ip_int <= ip_to_int(end):
-                    return True
-            return False
-        else:
+                    raise SecurityConfigError(
+                        f"Unsupported configuration format (use .yaml, .yml or .json): {config_path}")
+        except SecurityConfigError:
+            raise
+        except OSError as exc:
+            raise SecurityConfigError(f"Cannot read configuration file {config_path}: {exc.strerror or exc}") from None
+        except Exception as exc:
+            raise SecurityConfigError(f"Cannot parse configuration file {config_path}: {exc}") from None
+
+        if config is None:
+            return  # empty file
+        if not isinstance(config, dict):
+            raise SecurityConfigError(f"Configuration file {config_path} must contain a mapping at top level")
+
+        for ip in config.get('malicious_ips') or []:
             try:
-                return ipaddress.ip_address(ip).is_private
+                self.known_malicious_ips.add(str(ipaddress.ip_address(str(ip).strip())))
             except ValueError:
-                return False
-    
+                logger.warning("Ignoring invalid entry in malicious_ips: %r", ip)
+
+        for port in config.get('suspicious_ports') or []:
+            try:
+                self.suspicious_ports.add(int(port))
+            except (TypeError, ValueError):
+                logger.warning("Ignoring invalid entry in suspicious_ports: %r", port)
+
+        for name in config.get('trusted_processes') or []:
+            self.trusted_processes.add(str(name))
+
+        for tc in config.get('trusted_connections') or []:
+            if isinstance(tc, dict) and 'process' in tc and 'ip' in tc:
+                self.trusted_connections.add((str(tc['process']), str(tc['ip'])))
+            else:
+                logger.warning("Ignoring invalid entry in trusted_connections: %r", tc)
+
+        for rule in config.get('custom_rules') or []:
+            if not isinstance(rule, dict) or not all(k in rule for k in ('name', 'condition', 'threat_level')):
+                logger.warning("Ignoring custom rule without name/condition/threat_level: %r", rule)
+                continue
+            try:
+                exceptions = rule.get('exceptions') or []
+                if isinstance(exceptions, str):
+                    exceptions = [exceptions]
+                self.rules.append({
+                    'name': str(rule['name']),
+                    'description': str(rule.get('description', '')),
+                    'condition': compile_condition(rule['condition']),
+                    'threat_level': int(rule['threat_level']),
+                    'exceptions': [str(e) for e in exceptions],
+                })
+            except (TypeError, ValueError) as exc:
+                logger.warning("Ignoring custom rule %r: %s", rule.get('name'), exc)
+
+    def _is_private_ip(self, ip: str) -> bool:
+        """Check if IP address is private, loopback or link-local"""
+        try:
+            return ipaddress.ip_address(ip).is_private
+        except ValueError:
+            return False
+
     def _is_browser_or_known_http_client(self, process_name: str) -> bool:
         """Check if process is a known browser or HTTP client"""
         browsers = {'chrome', 'firefox', 'safari', 'opera', 'edge', 'brave', 'vivaldi', 
@@ -223,28 +260,10 @@ class ThreatIntelligence:
         return False
     
     def _is_unusual_subprocess_connection(self, conn) -> bool:
-        """Check if this is an unusual subprocess connection"""
-        unusual_subprocess_patterns = [
-            r'sh$', r'bash$', r'dash$', r'zsh$',
-            r'python[0-9.]*$', r'perl$', r'ruby$', r'node$',
-            r'cmd.exe$', r'powershell.exe$', r'wscript.exe$', r'cscript.exe$'
-        ]
-        
-        # Check if process matches any unusual subprocess pattern
-        for pattern in unusual_subprocess_patterns:
-            if re.search(pattern, conn.process_name):
-                # If it's in trusted processes, it's not unusual
-                if conn.process_name in self.trusted_processes:
-                    return False
-                
-                # If this specific connection is trusted, it's not unusual
-                if (conn.process_name, conn.rip) in self.trusted_connections:
-                    return False
-                
-                return True
-        
-        return False
-    
+        """Check if a bare shell or script interpreter owns the connection"""
+        name = os.path.basename(conn.process_name or '').lower()
+        return bool(_SUBPROCESS_PATTERN.match(name))
+
     def get_non_internet_processes(self) -> Set[str]:
         """Get set of processes that typically don't need internet access"""
         # These are examples - should be customized based on environment
@@ -259,13 +278,10 @@ class ThreatIntelligence:
         Analyze a connection for suspicious activity
         Updates the connection's threat level and suspicious status
         """
-        # Check if this connection was previously marked as suspicious
-        if hasattr(conn, 'key') and conn.key in self.suspicious_keys:
-            conn.suspicious = True
-            conn.threat_level = 1  # At least suspicious
-            conn.notes = "Previously marked as suspicious"
-            return
-        
+        conn.suspicious = False
+        conn.threat_level = 0
+        conn.notes = ""
+
         # Skip trusted processes
         if conn.process_name in self.trusted_processes:
             conn.notes = "Trusted process"
@@ -300,11 +316,7 @@ class ThreatIntelligence:
         
         if triggered_rules:
             conn.notes = "Triggered rules: " + ", ".join(triggered_rules)
-            
-        # If connection is suspicious, add to tracking set
-        if conn.suspicious and hasattr(conn, 'key'):
-            self.suspicious_keys.add(conn.key)
-    
+
     def batch_analyze(self, connections: Dict) -> Dict[str, List]:
         """
         Analyze multiple connections and return results categorized by threat level
@@ -332,93 +344,97 @@ class SecurityMonitor:
     """
     Monitors connections for security issues and provides alerting
     """
+    # A connection that stays suspicious is re-alerted after this many seconds
+    REALERT_SECONDS = 300
+    MAX_ALERT_HISTORY = 10000
+
     def __init__(self, config_path: str = None, quiet: bool = False):
         self.threat_intel = ThreatIntelligence(config_path)
         self.alert_history = []
-        self.last_check = time.time()
-        self.check_interval = 10  # seconds
+        self._alerted = {}  # connection key -> timestamp of last alert
         self.quiet = quiet  # Control console logging
-        
-        # Configure logging based on quiet mode
+
         self._setup_logging()
-        
+
     def _setup_logging(self):
-        """Set up logging configuration"""
-        # Set up file handler for security alerts
-        file_handler = logging.FileHandler("wtfcalls_security.log", mode="a")
-        file_handler.setFormatter(logging.Formatter(
-            '%(asctime)s [%(levelname)s] %(message)s',
-            datefmt='%Y-%m-%d %H:%M:%S'))
-        logger.addHandler(file_handler)
-        
-        # Set console handler only if not in quiet mode
-        if not self.quiet:
-            console_handler = logging.StreamHandler()
-            console_handler.setFormatter(logging.Formatter(
-                '[%(levelname)s] %(message)s'))
-            logger.addHandler(console_handler)
-            
-        # Set level
+        """Set up logging of security alerts (idempotent)"""
         logger.setLevel(logging.INFO)
-        
+
+        if not any(getattr(h, '_wtfcalls_file', False) for h in logger.handlers):
+            try:
+                # delay=True: the file is only created when the first alert is written
+                file_handler = logging.FileHandler(SECURITY_LOG_FILE, mode="a", delay=True)
+                file_handler._wtfcalls_file = True
+                file_handler.setFormatter(logging.Formatter(
+                    '%(asctime)s [%(levelname)s] %(message)s',
+                    datefmt='%Y-%m-%d %H:%M:%S'))
+                logger.addHandler(file_handler)
+                # Alerts have their own file; keep them out of the general log
+                logger.propagate = False
+            except OSError:
+                pass  # working directory not writable: alerts stay in memory only
+
+        has_console = any(getattr(h, '_wtfcalls_console', False) for h in logger.handlers)
+        if not self.quiet and not has_console:
+            console_handler = logging.StreamHandler()
+            console_handler._wtfcalls_console = True
+            console_handler.setFormatter(logging.Formatter('[%(levelname)s] %(message)s'))
+            logger.addHandler(console_handler)
+
     def check_connections(self, connections: Dict) -> List[dict]:
         """
-        Check connections for security issues
-        Returns a list of alerts
+        Analyze all connections (sets suspicious/threat_level/notes on each)
+        and return the alerts that are new since the last call.
         """
         now = time.time()
-        
-        # Only check periodically to avoid performance impact
-        if now - self.last_check < self.check_interval:
-            return []
-            
-        self.last_check = now
-        
-        # Analyze all connections
+
         results = self.threat_intel.batch_analyze(connections)
-        
-        # Generate alerts for suspicious and malicious connections
+
         alerts = []
-        
         for conn in results.get('suspicious', []) + results.get('malicious', []):
-            # Skip generating new alerts for previously alerted connections
-            if not self._is_already_alerted(conn):
-                alert = {
-                    'timestamp': now,
-                    'level': 'warning' if conn.threat_level == 1 else 'critical',
-                    'message': f"Suspicious connection: {conn.process_name}[{conn.pid}] -> {conn.rip}:{conn.rp}",
-                    'details': {
-                        'process': conn.process_name,
-                        'pid': conn.pid,
-                        'remote_ip': conn.rip,
-                        'remote_port': conn.rp,
-                        'local_ip': conn.lip,
-                        'local_port': conn.lp,
-                        'threat_level': conn.threat_level,
-                        'notes': conn.notes,
-                        'connection_key': conn.key if hasattr(conn, 'key') else None
-                    }
+            if self._is_already_alerted(conn, now):
+                continue
+            key = getattr(conn, 'key', None)
+            alert = {
+                'timestamp': now,
+                'level': 'warning' if conn.threat_level == 1 else 'critical',
+                'message': f"Suspicious connection: {conn.process_name}[{conn.pid}] -> {conn.rip}:{conn.rp}",
+                'details': {
+                    'process': conn.process_name,
+                    'pid': conn.pid,
+                    'remote_ip': conn.rip,
+                    'remote_port': conn.rp,
+                    'local_ip': conn.lip,
+                    'local_port': conn.lp,
+                    'threat_level': conn.threat_level,
+                    'notes': conn.notes,
+                    'connection_key': list(key) if key is not None else None
                 }
-                
-                # Add to history and return
-                self.alert_history.append(alert)
-                alerts.append(alert)
-            
+            }
+            if key is not None:
+                self._alerted[key] = now
+            self.alert_history.append(alert)
+            alerts.append(alert)
+
+        # Bound memory use on long runs
+        if len(self.alert_history) > self.MAX_ALERT_HISTORY:
+            del self.alert_history[:-self.MAX_ALERT_HISTORY]
+        for key in [k for k, ts in self._alerted.items()
+                    if now - ts >= self.REALERT_SECONDS and k not in connections]:
+            del self._alerted[key]
+
+        self.log_alerts(alerts)
         return alerts
-    
-    def _is_already_alerted(self, conn) -> bool:
-        """Check if this connection has already been alerted"""
-        if not hasattr(conn, 'key'):
+
+    def _is_already_alerted(self, conn, now: float = None) -> bool:
+        """Check if this connection has been alerted within the last 5 minutes"""
+        key = getattr(conn, 'key', None)
+        if key is None:
             return False
-            
-        # Look for this connection key in recent alerts
-        for alert in self.alert_history[-100:]:  # Check only last 100 alerts for performance
-            if (alert['details'].get('connection_key') == conn.key and
-                time.time() - alert['timestamp'] < 300):  # Only consider alerts from last 5 minutes
-                return True
-                
-        return False
-        
+        last = self._alerted.get(key)
+        now = time.time() if now is None else now
+        return last is not None and now - last < self.REALERT_SECONDS
+
     def log_alerts(self, alerts: List[dict]) -> None:
         """Log security alerts"""
         for alert in alerts:
@@ -441,42 +457,7 @@ class SecurityMonitor:
         return [a for a in self.alert_history 
                 if a['details']['process'].lower() == process_name.lower()]
                 
-    def export_alerts(self, filename: str, format: str = 'json') -> None:
-        """Export alerts to file"""
-        if not self.alert_history:
-            return
-            
-        try:
-            with open(filename, 'w') as f:
-                if format.lower() == 'json':
-                    # Convert timestamp to ISO format for better readability
-                    formatted_alerts = []
-                    for alert in self.alert_history:
-                        alert_copy = alert.copy()
-                        alert_copy['timestamp'] = time.strftime(
-                            '%Y-%m-%d %H:%M:%S', 
-                            time.localtime(alert['timestamp'])
-                        )
-                        formatted_alerts.append(alert_copy)
-                        
-                    json.dump(formatted_alerts, f, indent=2)
-                elif format.lower() == 'yaml':
-                    if yaml_available:
-                        import yaml
-                        # Convert timestamp to ISO format for better readability
-                        formatted_alerts = []
-                        for alert in self.alert_history:
-                            alert_copy = alert.copy()
-                            alert_copy['timestamp'] = time.strftime(
-                                '%Y-%m-%d %H:%M:%S', 
-                                time.localtime(alert['timestamp'])
-                            )
-                            formatted_alerts.append(alert_copy)
-                            
-                        yaml.dump(formatted_alerts, f)
-                    else:
-                        logger.error("PyYAML ist erforderlich für YAML-Export")
-                else:
-                    logger.error(f"Nicht unterstütztes Exportformat: {format}")
-        except Exception as e:
-            logger.error(f"Fehler beim Exportieren der Alarme: {str(e)}")
+    def export_alerts(self, filename: str, format: str = 'json') -> int:
+        """Export alerts to file; returns the number of alerts written"""
+        from utils import export_alerts
+        return export_alerts(self.alert_history, filename, format)

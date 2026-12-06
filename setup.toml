@@ -41,5 +41,5 @@ wtfcalls = "wtfcalls:main"
 
 [tool.setuptools]
 # Direktes Importieren der Module aus dem Hauptverzeichnis
-py-modules = ["wtfcalls", "connection", "collector", "dns_resolver", "table", "logger", "traffic", "security", "utils"]
+py-modules = ["wtfcalls", "wtfcalls_tui", "tracker", "filters", "connection", "collector", "dns_resolver", "logger", "traffic", "security", "utils"]
 # Statt packages = ["wtfcalls"]

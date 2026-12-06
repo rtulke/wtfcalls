@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-utils.py – Utility functions for WTFCalls
+utils.py – Export functions for WTFCalls
 """
-import json
 import csv
-import logging
+import json
 import time
 from typing import Dict, List
 
@@ -16,143 +15,98 @@ try:
 except ImportError:
     yaml_available = False
 
+CSV_FIELDS = ['pid', 'process_name', 'protocol', 'local_ip', 'local_port',
+              'remote_ip', 'remote_port', 'direction', 'first_seen', 'last_seen',
+              'duration', 'bytes_sent', 'bytes_received', 'traffic_measured',
+              'suspicious', 'threat_level', 'notes']
 
-def export_connections(connections: Dict, filename: str, format: str = 'csv') -> None:
-    """Export connections to file"""
-    if not connections:
-        return
-        
+
+class ExportError(Exception):
+    """An export could not be written"""
+
+
+def _connection_to_dict(conn) -> dict:
+    if hasattr(conn, 'to_dict'):
+        return conn.to_dict()
+    return {
+        'pid': conn.pid,
+        'process_name': conn.process_name,
+        'local_ip': conn.lip,
+        'local_port': conn.lp,
+        'remote_ip': conn.rip,
+        'remote_port': conn.rp,
+        'first_seen': conn.timestamp,
+    }
+
+
+def _require_yaml() -> None:
+    if not yaml_available:
+        raise ExportError("PyYAML is required for YAML export (pip install pyyaml)")
+
+
+def export_connections(connections: Dict, filename: str, format: str = 'csv') -> int:
+    """
+    Export connections to a file (also when there are none, so the caller
+    always gets a valid file). Returns the number of connections written.
+    Raises ExportError on failure.
+    """
+    fmt = (format or '').lower()
+    data = [_connection_to_dict(conn) for conn in connections.values()]
+
     try:
-        if format.lower() == 'csv':
-            _export_to_csv(connections, filename)
-        elif format.lower() == 'json':
-            _export_to_json(connections, filename)
-        elif format.lower() == 'yaml':
-            if yaml_available:
-                _export_to_yaml(connections, filename)
-            else:
-                logging.error("PyYAML ist erforderlich für YAML-Export")
+        if fmt == 'csv':
+            with open(filename, 'w', newline='', encoding='utf-8') as f:
+                writer = csv.DictWriter(f, fieldnames=CSV_FIELDS, extrasaction='ignore', restval='')
+                writer.writeheader()
+                writer.writerows(data)
+        elif fmt == 'json':
+            with open(filename, 'w', encoding='utf-8') as f:
+                json.dump(data, f, indent=2)
+        elif fmt == 'yaml':
+            _require_yaml()
+            with open(filename, 'w', encoding='utf-8') as f:
+                yaml.safe_dump(data, f, sort_keys=False)
         else:
-            logging.error(f"Nicht unterstütztes Exportformat: {format}")
-    except Exception as e:
-        logging.error(f"Export-Fehler: {str(e)}")
-        
-def _export_to_csv(connections: Dict, filename: str) -> None:
-    """Export connections to CSV format"""
-    with open(filename, 'w', newline='') as csvfile:
-        fieldnames = ['pid', 'process_name', 'local_ip', 'local_port', 
-                     'remote_ip', 'remote_port', 'timestamp', 
-                     'bytes_sent', 'bytes_received', 'suspicious', 'threat_level']
-        writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
-        
-        writer.writeheader()
-        for key, conn in connections.items():
-            row = {
-                'pid': conn.pid,
-                'process_name': conn.process_name,
-                'local_ip': conn.lip,
-                'local_port': conn.lp,
-                'remote_ip': conn.rip,
-                'remote_port': conn.rp,
-                'timestamp': conn.timestamp,
-            }
-            
-            # Add optional fields if available
-            if hasattr(conn, 'bytes_sent'):
-                row['bytes_sent'] = conn.bytes_sent
-                row['bytes_received'] = conn.bytes_received
-            else:
-                row['bytes_sent'] = 0
-                row['bytes_received'] = 0
-                
-            if hasattr(conn, 'suspicious'):
-                row['suspicious'] = conn.suspicious
-                row['threat_level'] = conn.threat_level
-            else:
-                row['suspicious'] = False
-                row['threat_level'] = 0
-                
-            writer.writerow(row)
-            
-def _export_to_json(connections: Dict, filename: str) -> None:
-    """Export connections to JSON format"""
-    data = []
-    for key, conn in connections.items():
-        if hasattr(conn, 'to_dict'):
-            data.append(conn.to_dict())
-        else:
-            data.append({
-                'pid': conn.pid,
-                'process_name': conn.process_name,
-                'local_ip': conn.lip,
-                'local_port': conn.lp,
-                'remote_ip': conn.rip,
-                'remote_port': conn.rp,
-                'timestamp': conn.timestamp
-            })
-            
-    with open(filename, 'w') as jsonfile:
-        json.dump(data, jsonfile, indent=2)
-        
-def _export_to_yaml(connections: Dict, filename: str) -> None:
-    """Export connections to YAML format"""
-    import yaml
-        
-    data = []
-    for key, conn in connections.items():
-        if hasattr(conn, 'to_dict'):
-            data.append(conn.to_dict())
-        else:
-            data.append({
-                'pid': conn.pid,
-                'process_name': conn.process_name,
-                'local_ip': conn.lip,
-                'local_port': conn.lp,
-                'remote_ip': conn.rip,
-                'remote_port': conn.rp,
-                'timestamp': conn.timestamp
-            })
-            
-    with open(filename, 'w') as yamlfile:
-        yaml.dump(data, yamlfile)
+            raise ExportError(f"Unsupported export format: {format}")
+    except OSError as exc:
+        raise ExportError(f"Cannot write {filename}: {exc.strerror or exc}") from None
+
+    return len(data)
 
 
-def export_alerts(alerts: List[dict], filename: str, format: str = 'json') -> None:
-    """Export security alerts to file"""
-    if not alerts:
-        return
-        
+def alert_format_for(filename: str) -> str:
+    """Alert export format derived from the file extension (default: json)"""
+    return 'yaml' if filename.lower().endswith(('.yaml', '.yml')) else 'json'
+
+
+def export_alerts(alerts: List[dict], filename: str, format: str = 'json') -> int:
+    """
+    Export security alerts to a JSON or YAML file. Returns the number of
+    alerts written. Raises ExportError on failure.
+    """
+    fmt = (format or '').lower()
+
+    formatted = []
+    for alert in alerts:
+        item = dict(alert)
+        item['timestamp'] = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(alert['timestamp']))
+        details = dict(item.get('details') or {})
+        if details.get('connection_key') is not None:
+            details['connection_key'] = list(details['connection_key'])
+        item['details'] = details
+        formatted.append(item)
+
     try:
-        with open(filename, 'w') as f:
-            if format.lower() == 'json':
-                # Convert timestamp to ISO format for better readability
-                formatted_alerts = []
-                for alert in alerts:
-                    alert_copy = alert.copy()
-                    alert_copy['timestamp'] = time.strftime(
-                        '%Y-%m-%d %H:%M:%S', 
-                        time.localtime(alert['timestamp'])
-                    )
-                    formatted_alerts.append(alert_copy)
-                    
-                json.dump(formatted_alerts, f, indent=2)
-            elif format.lower() == 'yaml':
-                if yaml_available:
-                    import yaml
-                    # Convert timestamp to ISO format for better readability
-                    formatted_alerts = []
-                    for alert in alerts:
-                        alert_copy = alert.copy()
-                        alert_copy['timestamp'] = time.strftime(
-                            '%Y-%m-%d %H:%M:%S', 
-                            time.localtime(alert['timestamp'])
-                        )
-                        formatted_alerts.append(alert_copy)
-                        
-                    yaml.dump(formatted_alerts, f)
-                else:
-                    logging.error("PyYAML ist erforderlich für YAML-Export")
-            else:
-                logging.error(f"Nicht unterstütztes Exportformat: {format}")
-    except Exception as e:
-        logging.error(f"Fehler beim Exportieren der Alarme: {str(e)}")
+        if fmt == 'json':
+            with open(filename, 'w', encoding='utf-8') as f:
+                json.dump(formatted, f, indent=2)
+        elif fmt == 'yaml':
+            _require_yaml()
+            with open(filename, 'w', encoding='utf-8') as f:
+                yaml.safe_dump(formatted, f, sort_keys=False)
+        else:
+            raise ExportError(f"Unsupported export format: {format}")
+    except OSError as exc:
+        raise ExportError(f"Cannot write {filename}: {exc.strerror or exc}") from None
+
+    return len(formatted)

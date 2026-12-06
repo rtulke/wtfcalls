@@ -2,17 +2,20 @@
 
 <b>W</b>hat <b>T</b>he <b>F</b>uck Calls is a tool for live security and monitoring of network connections and processes.
 
-![Example](/demo/wtfcalls.png)
+![Demo](/demo/wtfcalls.gif)
+
+The recording shows synthetic connections (`demo/demo_app.py`); regenerate it with `vhs demo/demo.tape`.
 
 
 ## Features
 
 - **Live Connection Monitoring**: Detect, filter and display all network connections in real-time
-- **TUI Interface**: Advanced textual user interface with filtering and multiple views
-- **Security Analysis**: Detect potentially suspicious connections based on configurable rules
-- **Traffic Monitoring**: Track data transferred for each connection
+- **TUI Interface**: Textual user interface with search, sorting, a detail view per connection and freeze
+- **Security Analysis**: Detect potentially suspicious connections based on configurable rules, and see which rule fired
+- **Traffic Monitoring**: Real per-connection byte counters, as totals or bytes per second
+- **Process Control**: Terminate the process behind a connection (with confirmation)
 - **Export Capabilities**: Export connection data and security alerts in CSV, JSON, or YAML format
-- **Compatibility**: Works on Linux and macOS systems
+- **Compatibility**: Linux (tested) and macOS (traffic counters and the non-root fallback are untested there)
 
 ## Installation
 
@@ -37,7 +40,7 @@ Required Python packages:
 ```bash
 su - root
 pip install --upgrade pip
-pip install psutil rich textual pyyaml ipaddress
+pip install psutil rich textual pyyaml
 git clone https://github.com/rtulke/wtfcalls.git
 cd wtfcalls
 chmod +x wtfcalls.py
@@ -53,17 +56,17 @@ cd wtfcalls
 chmod +x wtfcalls.py
 ```
 
-### Basic Installation (virtuall environment)
+### Basic Installation (virtual environment)
 
 ```bash
 git clone https://github.com/rtulke/wtfcalls.git
 cd wtfcalls
 chmod +x wtfcalls.py
 python3 -m venv .venv
-source .venv/bin/activate
-pip install --upgrade pip
-pip install -r requirements.txt
+.venv/bin/pip install -r requirements.txt
 ```
+
+Activating the environment is not necessary: `./wtfcalls.py` finds `.venv` by itself.
 
 
 ## Usage
@@ -90,6 +93,7 @@ work without activating it first. Run it as root to see the connections of all u
 | `s` | Cycle sort order: status, process, in, out, remote port |
 | `t` | Switch the traffic columns between totals and bytes per second |
 | `e` | Export the connections currently shown to `wtfcalls-export-<time>.json` |
+| `k` | Terminate the process of the selected connection: asks first, then `y` = SIGTERM, `K` = SIGKILL |
 | `Space` | Freeze / unfreeze the display |
 | `r` | Refresh now (also unfreezes) |
 | `R` | Reset: forget history, traffic and DNS cache |
@@ -145,6 +149,7 @@ wtfcalls/
 ├── wtfcalls_tui.py               # TUI interface (Textual)
 ├── tracker.py                    # Connection state: new / active / closed
 ├── filters.py                    # Command-line filters and search matching
+├── process_control.py            # Safe signalling of a connection's process
 ├── connection.py                 # Connection class definitions
 ├── collector.py                  # Connection collection methods
 ├── dns_resolver.py               # DNS resolution handling
@@ -153,6 +158,7 @@ wtfcalls/
 ├── utils.py                      # Export functions
 ├── logger.py                     # Syslog logging (currently unused)
 ├── default_security.yaml         # Example security rules
+├── demo/                         # Synthetic demo (demo_app.py) and VHS tape for the README recording
 └── tests/                        # pytest suite
 ```
 

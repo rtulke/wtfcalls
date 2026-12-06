@@ -72,6 +72,10 @@ work without activating it first. Run it as root to see the connections of all u
 | --- | --- |
 | `/` | Search (terms are combined with AND; `Tab` completes, `Enter` applies, empty input clears) |
 | `Ctrl+L` | Clear search |
+| `Enter` | Details of the selected connection, including the rules that flagged it |
+| `s` | Cycle sort order: status, process, in, out, remote port |
+| `t` | Switch the traffic columns between totals and bytes per second |
+| `e` | Export the connections currently shown to `wtfcalls-export-<time>.json` |
 | `Space` | Freeze / unfreeze the display |
 | `r` | Refresh now (also unfreezes) |
 | `R` | Reset: forget history, traffic and DNS cache |
@@ -175,6 +179,16 @@ custom_rules:
     condition: "conn.rp > 50000"
     threat_level: 1
     exceptions: ["torrent", "bittorrent"]
+```
+
+Built-in rules can be switched by name with `enable_rules` / `disable_rules`. The rule
+"Non-browser on HTTP/HTTPS" is off by default because it flags most ordinary software:
+
+```yaml
+enable_rules:
+  - "Non-browser on HTTP/HTTPS"
+disable_rules:
+  - "High data volume"
 ```
 
 Rule conditions are expressions over `conn` (`conn.pid`, `conn.process_name`, `conn.lip`, `conn.lp`,

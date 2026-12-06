@@ -172,7 +172,7 @@ def test_ssh_is_not_a_shell():
     assert not intel._is_unusual_subprocess_connection(make_conn(name="ssh"))
     assert not intel._is_unusual_subprocess_connection(make_conn(name="dbus-launch"))
     assert intel._is_unusual_subprocess_connection(make_conn(name="bash"))
-    assert intel._is_unusual_subprocess_connection(make_conn(name="python3.13"))
+    assert not intel._is_unusual_subprocess_connection(make_conn(name="python3.13"))
 
 
 def test_trusted_process_and_custom_rules(tmp_path):
@@ -447,3 +447,40 @@ def test_cli_validation_and_export(tmp_path, monkeypatch, capsys):
     exported = json.loads(alerts.read_text())
     assert len(exported) == 1 and exported[0]["details"]["remote_port"] == 4444
     assert "Exported 1 connections" in capsys.readouterr().out
+
+
+def test_noisy_rule_is_opt_in(tmp_path):
+    def verdict(intel, **spec):
+        conn = make_conn(**spec)
+        intel.analyze_connection(conn)
+        return conn
+
+    default = ThreatIntelligence()
+    assert not verdict(default, name="Telegram", rp=443).suspicious
+    assert not verdict(default, name="python3", rp=443).suspicious
+    assert not verdict(default, name="node", rp=8000).suspicious
+    shell = verdict(default, name="bash", rp=8000)
+    assert shell.suspicious and shell.context['rules'][0][0] == "Unusual subprocess connections"
+
+    cfg = tmp_path / "sec.yaml"
+    cfg.write_text("enable_rules: ['non-browser on http/https', 'No such rule']\n"
+                   "disable_rules: ['Suspicious port']\n")
+    custom = ThreatIntelligence(str(cfg))
+    assert verdict(custom, name="Telegram", rp=443).suspicious
+    assert not verdict(custom, name="firefox", rp=443).suspicious
+    assert not verdict(custom, name="nc", rp=4444).suspicious
+
+
+def test_traffic_rate(monkeypatch):
+    import traffic as traffic_module
+    monitor = TrafficMonitor()
+    monitor.available = True
+    clock = [100.0]
+    monkeypatch.setattr(traffic_module.time, "time", lambda: clock[0])
+    key4 = ("192.168.1.10", 50000, "93.184.216.34", 443)
+    for sent, received in ((0, 0), (1000, 4000), (2000, 8000)):
+        conn = make_conn()
+        monkeypatch.setattr(monitor, "_collect", lambda s=sent, r=received: {key4: (s, r)})
+        monitor.update({conn.key: conn})
+        clock[0] += 2.0
+    assert (conn.rate_sent, conn.rate_received) == (500.0, 2000.0)

@@ -270,3 +270,69 @@ def test_cli_filter_applies_in_tui():
             await settle(pilot)
             assert column(app, "program") == ["nc"]
     run(scenario())
+
+
+def test_detail_dialog_sort_rates_export(tmp_path):
+    from wtfcalls_tui import DetailModal
+
+    async def scenario():
+        app, collector, traffic = make_app([FIREFOX, SSH, NC])
+        ssh_socket = ("192.168.1.10", 50002, "10.0.0.7", 22)
+        traffic.counters[ssh_socket] = (1000, 9000)
+        traffic.counters[("192.168.1.10", 50001, "93.184.216.34", 443)] = (500, 100)
+        async with app.run_test(size=(140, 30)) as pilot:
+            await settle(pilot)
+
+            # Enter on the suspicious row explains the verdict
+            await pilot.press("down", "enter")
+            await pilot.pause()
+            assert isinstance(app.screen, DetailModal)
+            text = app.screen.details().plain
+            assert "nc (PID 30)" in text and "203.0.113.9 port 4444" in text
+            assert "Suspicious port (level 1): Connection to potentially suspicious port" in text
+            assert "no byte counters" in text
+            await pilot.press("/")            # other dialogs do not stack on top
+            await pilot.pause()
+            assert isinstance(app.screen, DetailModal)
+            await pilot.press("escape")
+            await pilot.pause()
+            assert app.is_running and not isinstance(app.screen, DetailModal)
+
+            # s cycles the sort order: status -> process -> in -> out -> remote port
+            assert column(app, "program") == ["firefox", "nc", "ssh"]
+            await pilot.press("s", "s")
+            await pilot.pause()
+            assert "Sort: in" in app.status_display.text
+            assert column(app, "program") == ["ssh", "firefox", "nc"]      # 9000, 100, unmeasured
+            await pilot.press("s")
+            await pilot.pause()
+            assert column(app, "program") == ["ssh", "firefox", "nc"]      # 1000, 500, unmeasured
+            await pilot.press("s")
+            await pilot.pause()
+            assert column(app, "rport") == ["22", "443", "4444"]
+            await pilot.press("s")
+            await pilot.pause()
+            assert "Sort:" not in app.status_display.text
+
+            # t switches the traffic columns to bytes/second
+            await pilot.press("t")
+            await pilot.pause()
+            labels = [str(c.label) for c in app.connection_table.columns.values()]
+            assert "In/s" in labels and "Out/s" in labels
+            assert column(app, "in") == ["0B", "-", "0B"]
+            await pilot.press("t")
+            await pilot.pause()
+            assert column(app, "in") == ["100B", "-", "8.8K"]
+
+            # e exports what is shown
+            app.current_search_filter = "ssh"
+            app.update_display()
+            await pilot.press("e")
+            await pilot.pause()
+            assert "Exported 1 connections to" in app.status_display.text
+            import glob
+            import json
+            files = glob.glob("wtfcalls-export-*.json")
+            assert len(files) == 1
+            assert [c["process_name"] for c in json.load(open(files[0]))] == ["ssh"]
+    run(scenario())

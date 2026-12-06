@@ -144,6 +144,9 @@ class EnhancedConnection(Connection):
         # False until real per-socket counters were read for this connection.
         # bytes_sent/bytes_received stay 0 (never estimated) while this is False.
         self.traffic_measured = False
+        # Recent throughput in bytes/second (0 until two measurements exist)
+        self.rate_sent = 0.0
+        self.rate_received = 0.0
         self.first_seen = self.timestamp
         self.last_seen = self.timestamp
         self.last_update = self.timestamp

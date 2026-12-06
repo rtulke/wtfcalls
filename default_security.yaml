@@ -53,6 +53,14 @@ trusted_connections:
   - process: python
     ip: 127.0.0.1
 
+# Built-in rules can be switched on or off by name. Built-in rules:
+#   "Suspicious port", "Private to public", "Unusual subprocess connections",
+#   "High data volume", "Known malicious IP"            (on by default)
+#   "Non-browser on HTTP/HTTPS"                           (off by default: flags
+#   every program on port 80/443/8080/8443 that is not a known browser/client)
+enable_rules: []
+disable_rules: []
+
 # Custom rules
 custom_rules:
   - name: "Non-standard shell port connection"

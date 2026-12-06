@@ -126,10 +126,12 @@ class ConnectionTracker:
     def view(self, now: Optional[float] = None,
              conn_filter: Optional[ConnectionFilter] = None,
              search: str = "",
-             resolve: Optional[Callable[[str], str]] = None) -> View:
+             resolve: Optional[Callable[[str], str]] = None,
+             sort_key: Optional[Callable[[Row], tuple]] = None) -> View:
         """
         The connections to display at time `now`, filtered and sorted
-        (new first, then active, then recently closed).
+        (new first, then active, then recently closed). With sort_key the
+        rows are ordered by it instead; the default order breaks ties.
         """
         now = time.time() if now is None else now
         with self._state_lock:
@@ -167,6 +169,8 @@ class ConnectionTracker:
 
         rows.sort(key=lambda r: (_STATUS_ORDER[r.status], (r.conn.process_name or '').lower(),
                                  r.conn.pid, r.conn.rip, r.conn.rp, r.conn.lp))
+        if sort_key is not None:
+            rows.sort(key=sort_key)   # stable: keeps the default order within ties
 
         return View(rows, counts[STATUS_NEW] + counts[STATUS_ACTIVE],
                     counts[STATUS_NEW], counts[STATUS_CLOSED], suspicious)

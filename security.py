@@ -76,10 +76,11 @@ def compile_condition(expression: str) -> Callable:
     return lambda conn: bool(eval(code, env, {'conn': conn}))
 
 
-# Interpreters and shells: a bare one of these talking to the network is unusual
-_SUBPROCESS_PATTERN = re.compile(
-    r'^(sh|bash|dash|zsh|ksh|fish|python[0-9.]*|perl|ruby|node|'
-    r'cmd\.exe|powershell\.exe|wscript\.exe|cscript\.exe)$'
+# A bare shell or Windows script host talking to the network is unusual.
+# Script interpreters (python, node, ...) are deliberately not listed: they
+# are ordinary network clients on most machines.
+_SHELL_PATTERN = re.compile(
+    r'^(sh|bash|dash|zsh|ksh|fish|cmd\.exe|powershell\.exe|wscript\.exe|cscript\.exe)$'
 )
 
 
@@ -134,7 +135,7 @@ class ThreatIntelligence:
             },
             {
                 'name': 'Unusual subprocess connections',
-                'description': 'Subprocess making unusual outbound connections',
+                'description': 'Shell or script host with a network connection',
                 'condition': lambda conn: self._is_unusual_subprocess_connection(conn),
                 'threat_level': 1
             },
@@ -144,6 +145,8 @@ class ThreatIntelligence:
                 'condition': lambda conn: (conn.rp in (80, 443, 8080, 8443) and 
                                           not self._is_browser_or_known_http_client(conn.process_name)),
                 'threat_level': 1,
+                # Flags most ordinary software; opt in with enable_rules in the config file
+                'enabled': False,
                 'exceptions': ['com.apple.WebKit', 'updates', 'slack', 'spotify', 'curl', 'wget']
             },
             {
@@ -211,6 +214,16 @@ class ThreatIntelligence:
             else:
                 logger.warning("Ignoring invalid entry in trusted_connections: %r", tc)
 
+        # Switch built-in rules on or off by name
+        by_name = {rule['name'].lower(): rule for rule in self.rules}
+        for option, enabled in (('enable_rules', True), ('disable_rules', False)):
+            for name in config.get(option) or []:
+                rule = by_name.get(str(name).strip().lower())
+                if rule is None:
+                    logger.warning("Ignoring unknown rule in %s: %r", option, name)
+                else:
+                    rule['enabled'] = enabled
+
         for rule in config.get('custom_rules') or []:
             if not isinstance(rule, dict) or not all(k in rule for k in ('name', 'condition', 'threat_level')):
                 logger.warning("Ignoring custom rule without name/condition/threat_level: %r", rule)
@@ -262,7 +275,7 @@ class ThreatIntelligence:
     def _is_unusual_subprocess_connection(self, conn) -> bool:
         """Check if a bare shell or script interpreter owns the connection"""
         name = os.path.basename(conn.process_name or '').lower()
-        return bool(_SUBPROCESS_PATTERN.match(name))
+        return bool(_SHELL_PATTERN.match(name))
 
     def get_non_internet_processes(self) -> Set[str]:
         """Get set of processes that typically don't need internet access"""
@@ -281,6 +294,9 @@ class ThreatIntelligence:
         conn.suspicious = False
         conn.threat_level = 0
         conn.notes = ""
+        context = getattr(conn, 'context', None)
+        if isinstance(context, dict):
+            context['rules'] = []   # (name, description, threat_level) of triggered rules
 
         # Skip trusted processes
         if conn.process_name in self.trusted_processes:
@@ -297,6 +313,8 @@ class ThreatIntelligence:
         max_threat_level = 0
         
         for rule in self.rules:
+            if not rule.get('enabled', True):
+                continue
             # Skip if there are exceptions and process is in them
             exceptions = rule.get('exceptions', [])
             if any(ex.lower() in conn.process_name.lower() for ex in exceptions):
@@ -306,6 +324,9 @@ class ThreatIntelligence:
             try:
                 if rule['condition'](conn):
                     triggered_rules.append(rule['name'])
+                    if isinstance(context, dict):
+                        context['rules'].append(
+                            (rule['name'], rule.get('description', ''), rule['threat_level']))
                     max_threat_level = max(max_threat_level, rule['threat_level'])
             except Exception as e:
                 logger.debug(f"Rule {rule['name']} evaluation error: {str(e)}")

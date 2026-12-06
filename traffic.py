@@ -30,6 +30,8 @@ Counters = Tuple[int, int]
 
 _SS_FIELD = re.compile(r'\b(bytes_sent|bytes_acked|bytes_received):(\d+)')
 HISTORY_LENGTH = 60
+# Number of polls the displayed bytes/second rate is averaged over
+RATE_WINDOW = 5
 # Give up on a tool after this many consecutive failures
 MAX_FAILURES = 3
 
@@ -202,6 +204,13 @@ class TrafficMonitor:
             history.append((now, conn.bytes_sent, conn.bytes_received))
             if len(history) > HISTORY_LENGTH:
                 del history[:-HISTORY_LENGTH]
+
+            # Recent rate: against the sample RATE_WINDOW polls ago
+            reference = history[max(0, len(history) - 1 - RATE_WINDOW)]
+            elapsed = now - reference[0]
+            if elapsed > 0:
+                conn.rate_sent = max(0.0, (conn.bytes_sent - reference[1]) / elapsed)
+                conn.rate_received = max(0.0, (conn.bytes_received - reference[2]) / elapsed)
 
     def get_traffic_rate(self, key: Tuple) -> Tuple[float, float]:
         """Average (sent, received) rate in bytes/sec over the recorded history"""

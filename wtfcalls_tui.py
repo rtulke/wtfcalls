@@ -8,6 +8,7 @@ the tracker's view and handles keys. Importing it requires `textual`.
 """
 import asyncio
 import logging
+import os
 import time
 from typing import List, Optional, Tuple
 
@@ -22,6 +23,7 @@ from textual.widgets.option_list import Option
 from dns_resolver import DNSResolver
 from filters import ConnectionFilter, security_label
 from tracker import STATUS_CLOSED, STATUS_NEW, ConnectionTracker
+from utils import ExportError, export_connections
 
 logger = logging.getLogger("wtfcalls.tui")
 
@@ -88,6 +90,15 @@ SEARCH_PATTERNS = (
     ("outbound", "Outgoing connections"),
     ("inbound", "Incoming connections"),
 )
+# Sort modes cycled with "s": (name shown in the status bar, key function or None)
+SORT_MODES = (
+    ("status", None),
+    ("process", lambda row: ((row.conn.process_name or "").lower(), row.conn.pid)),
+    ("in", "traffic_in"),     # resolved in WTFCallsApp._sort_key (total or rate)
+    ("out", "traffic_out"),
+    ("remote port", lambda row: (row.conn.rp, row.conn.rip)),
+)
+
 DEFAULT_SUGGESTIONS = ("firefox", "port:443", "192.168.", "suspicious")
 MAX_SUGGESTIONS = 8
 
@@ -109,6 +120,17 @@ def format_bytes(value: float) -> str:
             return f"{int(value)}B" if unit == "B" else f"{value:.1f}{unit}"
         value /= 1024
     return f"{value:.1f}T"
+
+
+def format_duration(seconds: float) -> str:
+    seconds = int(max(0, seconds))
+    hours, rest = divmod(seconds, 3600)
+    minutes, secs = divmod(rest, 60)
+    if hours:
+        return f"{hours}h {minutes:02d}m {secs:02d}s"
+    if minutes:
+        return f"{minutes}m {secs:02d}s"
+    return f"{secs}s"
 
 
 def address_widths(total_width: int) -> Tuple[int, int]:
@@ -273,30 +295,115 @@ class SearchModal(ModalScreen):
         self.dismiss(None)
 
 
+class DetailModal(ModalScreen):
+    """Everything known about one connection, including why it was flagged"""
+
+    CSS = """
+    DetailModal {
+        align: center middle;
+    }
+
+    #detail_dialog {
+        width: 84;
+        max-width: 100%;
+        height: auto;
+        max-height: 100%;
+        border: solid $accent;
+        background: $surface;
+        padding: 0 1;
+        overflow-y: auto;
+    }
+    """
+
+    BINDINGS = [
+        Binding("escape", "close", "Close"),
+        Binding("enter", "close", "Close", show=False),
+        Binding("q", "close", "Close", show=False),
+    ]
+
+    def __init__(self, conn, status: str, hostname: str = ""):
+        super().__init__()
+        self.conn = conn
+        self.status = status
+        self.hostname = hostname
+
+    def details(self) -> Text:
+        conn = self.conn
+        label, style = SECURITY_TEXT[security_label(conn)]
+        text = Text()
+
+        def line(name: str, value: str, value_style: str = "") -> None:
+            text.append(f"{name:<12}", style="bold")
+            text.append(f"{value}\n", style=value_style)
+
+        line("Process", f"{conn.process_name} (PID {conn.pid or 'unknown'})")
+        line("Protocol", getattr(conn, 'proto', 'tcp').upper())
+        line("Local", f"{conn.lip} port {conn.lp}")
+        line("Remote", f"{conn.rip} port {conn.rp}")
+        if self.hostname and self.hostname != conn.rip:
+            line("Hostname", self.hostname)
+        line("Direction", "outbound" if conn.direction == "out" else "inbound")
+        line("Status", self.status)
+        first_seen = getattr(conn, 'first_seen', conn.timestamp)
+        line("First seen", time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(first_seen))
+             + f"  ({format_duration(getattr(conn, 'duration', 0))} observed)")
+        if getattr(conn, 'traffic_measured', False):
+            line("Received", f"{format_bytes(conn.bytes_received)}  ({format_bytes(conn.rate_received)}/s)")
+            line("Sent", f"{format_bytes(conn.bytes_sent)}  ({format_bytes(conn.rate_sent)}/s)")
+        else:
+            line("Traffic", "no byte counters available for this socket")
+        line("Security", label, style)
+
+        rules = (getattr(conn, 'context', None) or {}).get('rules') or []
+        for name, description, level in rules:
+            text.append(f"  - {name}", style="bold")
+            text.append(f" (level {level})")
+            if description:
+                text.append(f": {description}")
+            text.append("\n")
+        if not rules and getattr(conn, 'notes', ''):
+            text.append(f"  {conn.notes}\n")
+
+        text.append("\nEsc / Enter to close", style="dim")
+        return text
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="detail_dialog"):
+            yield Static(self.details(), id="detail_text")
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+
 class ConnectionTable(DataTable):
     """Connection list that keeps cursor and scroll position across updates"""
 
     def __init__(self, **kwargs):
         super().__init__(cursor_type="row", zebra_stripes=True, show_header=True, **kwargs)
         self._widths: Optional[Tuple[int, int]] = None
+        self._column_layout = None
         self._keys: List[str] = []
         self._signatures: dict = {}
 
-    def set_address_widths(self, local: int, remote: int) -> bool:
-        """(Re)create the columns for the given address column widths.
+    def set_layout(self, local: int, remote: int, rates: bool = False) -> bool:
+        """(Re)create the columns for the given address column widths and
+        traffic mode (totals or bytes/second).
         Returns True if the table was rebuilt and needs its rows again."""
-        if self._widths == (local, remote):
+        if self._column_layout == (local, remote, rates):
             return False
+        self._column_layout = (local, remote, rates)
         self._widths = (local, remote)
         self.clear(columns=True)
         self._keys = []
         self._signatures = {}
         flexible = {"local": local, "remote": remote}
         for key, label, width in COLUMNS:
+            if rates and key in ("in", "out"):
+                label += "/s"
             self.add_column(label, width=width if width is not None else flexible[key], key=key)
         return True
 
-    def _cursor_key(self) -> Optional[str]:
+    def cursor_key(self) -> Optional[str]:
         if not self._keys:
             return None
         row = self.cursor_row
@@ -323,7 +430,7 @@ class ConnectionTable(DataTable):
             self._signatures = signatures
             return
 
-        cursor_key = self._cursor_key()
+        cursor_key = self.cursor_key()
         cursor_row = self.cursor_row
         scroll_y = self.scroll_y
 
@@ -420,7 +527,10 @@ class WTFCallsApp(App):
         Binding("R", "reset", "Reset"),
         Binding("space", "toggle_freeze", "Freeze"),
         Binding("/", "open_search", "Search"),
-        Binding("ctrl+l", "clear_search", "Clear search"),
+        Binding("ctrl+l", "clear_search", "Clear search", show=False),
+        Binding("s", "cycle_sort", "Sort"),
+        Binding("t", "toggle_rates", "Total/Rate"),
+        Binding("e", "export", "Export"),
     ]
 
     def __init__(self, config: dict, tracker: Optional[ConnectionTracker] = None,
@@ -444,6 +554,9 @@ class WTFCallsApp(App):
         self._flash = ""
         self._flash_timer = None
         self._counts = (0, 0, 0, 0)
+        self._rows = {}          # table row key -> tracker Row currently shown
+        self.sort_mode = 0       # index into SORT_MODES
+        self.show_rates = False  # In/Out columns: totals or bytes/second
 
         self.connection_table: Optional[ConnectionTable] = None
         self.status_display: Optional[StatusDisplay] = None
@@ -479,7 +592,7 @@ class WTFCallsApp(App):
     def _apply_widths(self) -> bool:
         if not self.connection_table:
             return False
-        return self.connection_table.set_address_widths(*address_widths(self.size.width))
+        return self.connection_table.set_layout(*address_widths(self.size.width), self.show_rates)
 
     def debug(self, message: str) -> None:
         if self.debug_display:
@@ -519,12 +632,25 @@ class WTFCallsApp(App):
         # While frozen, time stands still too: nothing ages out of NEW/CLOSED
         now = self.frozen_timestamp if self.frozen and self.frozen_timestamp else time.time()
         view = self.tracker.view(now, self.conn_filter, self.current_search_filter,
-                                 self.dns_resolver.resolve)
+                                 self.dns_resolver.resolve, self._sort_key())
 
+        self._rows = {repr(row.key): row for row in view.rows}
         self.connection_table.update_rows(
             [(repr(row.key), self.format_connection_row(row.conn, row.status)) for row in view.rows])
         self._counts = (view.active, view.new, view.closed, view.suspicious)
         self._render_status()
+
+    def _sort_key(self):
+        key = SORT_MODES[self.sort_mode][1]
+        if key == "traffic_in":
+            attr = "rate_received" if self.show_rates else "bytes_received"
+        elif key == "traffic_out":
+            attr = "rate_sent" if self.show_rates else "bytes_sent"
+        else:
+            return key
+        # Largest first; sockets without counters last
+        return lambda row: (not getattr(row.conn, 'traffic_measured', False),
+                            -(getattr(row.conn, attr, 0) or 0))
 
     def _render_status(self) -> None:
         if not self.status_display:
@@ -538,6 +664,8 @@ class WTFCallsApp(App):
             parts.append("Traffic: n/a")
         if self.frozen and self.frozen_timestamp:
             parts.append("FROZEN at " + time.strftime("%H:%M:%S", time.localtime(self.frozen_timestamp)))
+        if self.sort_mode:
+            parts.append(f"Sort: {SORT_MODES[self.sort_mode][0]}")
         if self.current_search_filter:
             parts.append(f"Search: {self.current_search_filter}")
         if self._error:
@@ -569,7 +697,11 @@ class WTFCallsApp(App):
         if closed:
             security_style = (security_style + " dim").strip()
 
-        if getattr(conn, 'traffic_measured', False):
+        if getattr(conn, 'traffic_measured', False) and self.show_rates:
+            # A closed connection transfers nothing any more
+            traffic_in = format_bytes(0 if closed else conn.rate_received)
+            traffic_out = format_bytes(0 if closed else conn.rate_sent)
+        elif getattr(conn, 'traffic_measured', False):
             traffic_in = format_bytes(conn.bytes_received)
             traffic_out = format_bytes(conn.bytes_sent)
         else:
@@ -628,8 +760,8 @@ class WTFCallsApp(App):
             self.update_display()
 
     def action_open_search(self) -> None:
-        if isinstance(self.screen, SearchModal):
-            return
+        if len(self.screen_stack) > 1:
+            return  # a dialog is already open
         self.push_screen(SearchModal(self.current_search_filter), self._on_search_result)
 
     def _on_search_result(self, query: Optional[str]) -> None:
@@ -642,3 +774,32 @@ class WTFCallsApp(App):
     def action_clear_search(self) -> None:
         self.current_search_filter = ""
         self.update_display()
+
+    def action_cycle_sort(self) -> None:
+        self.sort_mode = (self.sort_mode + 1) % len(SORT_MODES)
+        self.update_display()
+
+    def action_toggle_rates(self) -> None:
+        """Switch the In/Out columns between total bytes and bytes per second"""
+        self.show_rates = not self.show_rates
+        self._apply_widths()
+        self.update_display()
+
+    def action_export(self) -> None:
+        """Write the connections currently shown (after filters and search) to a JSON file"""
+        filename = os.path.abspath(time.strftime("wtfcalls-export-%Y%m%d-%H%M%S.json"))
+        connections = {key: row.conn for key, row in self._rows.items()}
+        try:
+            count = export_connections(connections, filename, "json")
+        except ExportError as exc:
+            self.flash(f"Export failed: {exc}", 5.0)
+            return
+        self.flash(f"Exported {count} connections to {filename}", 5.0)
+
+    def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
+        """Enter or click on a row: show its details"""
+        event.stop()
+        row = self._rows.get(event.row_key.value)
+        if row is None or len(self.screen_stack) > 1:
+            return  # unknown row, or a dialog is already open
+        self.push_screen(DetailModal(row.conn, row.status, self.dns_resolver.resolve(row.conn.rip)))

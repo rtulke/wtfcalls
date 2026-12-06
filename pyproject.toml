@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "wtfcalls"
-version = "0.2.0"
+version = "0.3.0"
 authors = [
     {name = "Robert Tulke", email = "rt@debian.sh"},
 ]
-description = "Live detector for outgoing network calls on both macOS and Linux"
+description = "Live monitor for network connections and the processes behind them (Linux and macOS)"
 readme = "README.md"
-requires-python = ">=3.6"
+requires-python = ">=3.9"
 license = {text = "GPL-3.0-or-later"}
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -26,20 +26,23 @@ classifiers = [
 ]
 dependencies = [
     "psutil>=5.8.0",
-    "rich>=10.0.0",
+    "rich>=13.0.0",
+    "textual>=0.50.0",
+    "pyyaml>=5.4.1",
 ]
 
 [project.optional-dependencies]
-full = [
-    "textual>=0.1.18",
-    "pyyaml>=5.1",
-    "ipaddress",
-]
+dev = ["pytest"]
+
+[project.urls]
+Homepage = "https://github.com/rtulke/wtfcalls"
 
 [project.scripts]
 wtfcalls = "wtfcalls:main"
 
 [tool.setuptools]
-# Direktes Importieren der Module aus dem Hauptverzeichnis
+# Flat layout: the modules live in the repository root
 py-modules = ["wtfcalls", "wtfcalls_tui", "tracker", "filters", "connection", "collector", "dns_resolver", "logger", "traffic", "security", "utils"]
-# Statt packages = ["wtfcalls"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

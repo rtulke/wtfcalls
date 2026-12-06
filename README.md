@@ -16,6 +16,20 @@
 
 ## Installation
 
+### Install as a command (recommended)
+
+```bash
+git clone https://github.com/rtulke/wtfcalls.git
+cd wtfcalls
+pipx install .        # or: pip install . inside a virtual environment
+wtfcalls
+```
+
+Use `pipx` or a virtual environment rather than a system-wide `pip install`: the modules are
+installed as top-level modules (`utils`, `filters`, ...) and could clash with other packages.
+
+The sections below run `wtfcalls.py` straight from the checkout instead.
+
 
 ### Basic Installation (OS wide, Not recommended)
 

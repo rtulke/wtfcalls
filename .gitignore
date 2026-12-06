@@ -178,3 +178,6 @@ cython_debug/
 # wtfcalls
 *.log*
 countlines.sh
+
+# wtfcalls runtime output
+wtfcalls-export-*.json

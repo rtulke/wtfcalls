@@ -1,0 +1,272 @@
+"""End-to-end tests of the Textual app with a simulated terminal"""
+import asyncio
+
+import pytest
+
+pytest.importorskip("textual")
+
+from filters import ConnectionFilter
+from helpers import FakeCollector, FakeResolver, FakeTraffic
+from security import SecurityMonitor
+from tracker import ConnectionTracker
+from wtfcalls_tui import (ConnectionTable, SearchModal, WTFCallsApp, address_widths,
+                          fit, format_bytes)
+
+FIREFOX = dict(pid=10, name="firefox", lp=50001, rip="93.184.216.34", rp=443)
+SSH = dict(pid=20, name="ssh", lp=50002, rip="10.0.0.7", rp=22)
+NC = dict(pid=30, name="nc", lp=50003, rip="203.0.113.9", rp=4444)
+# Markup-like text everywhere a user or the network could put it
+EVIL = dict(pid=40, name="[bold]x[/nope]", lp=50004, rip="198.51.100.1", rp=8000)
+
+
+def make_app(specs, size=(140, 30), **config):
+    collector = FakeCollector(specs)
+    traffic = FakeTraffic()
+    config = {"delay_new": 10, "delay_closed": 10, "poll_interval": 0.1, **config}
+    tracker = ConnectionTracker(config, collector=collector, traffic_monitor=traffic,
+                                security_monitor=SecurityMonitor(quiet=True))
+    resolver = FakeResolver({"93.184.216.34": "example.com"})
+    app = WTFCallsApp(config, tracker=tracker, conn_filter=ConnectionFilter.from_config(config),
+                      dns_resolver=resolver)
+    return app, collector, traffic
+
+
+def run(coro):
+    asyncio.run(coro)
+
+
+def table_rows(app):
+    table = app.connection_table
+    return [[str(cell) for cell in table.get_row_at(i)] for i in range(table.row_count)]
+
+
+def column(app, name):
+    index = [c for c in ("pid", "program", "local", "lport", "remote", "rport", "dir",
+                         "security", "in", "out", "status")].index(name)
+    return [row[index] for row in table_rows(app)]
+
+
+async def settle(pilot, polls=2):
+    for _ in range(polls):
+        await pilot.app.refresh_data()
+    await pilot.pause()
+
+
+def test_helpers():
+    assert fit("abcdef", 4) == "abc…" and fit("abc", 4) == "abc" and fit("abc", 1) == "a"
+    assert [format_bytes(v) for v in (0, 1023, 1024, 1536, 5 * 1024**2, 3 * 1024**3)] == \
+        ["0B", "1023B", "1.0K", "1.5K", "5.0M", "3.0G"]
+    assert address_widths(80) == (15, 15)
+    assert address_widths(400) == (39, 60)
+    local, remote = address_widths(140)
+    assert 15 <= local <= 39 and 15 <= remote <= 60
+
+
+def test_rows_columns_and_status():
+    async def scenario():
+        app, collector, traffic = make_app([FIREFOX, SSH, NC, EVIL])
+        traffic.counters[("192.168.1.10", 50001, "93.184.216.34", 443)] = (2048, 5 * 1024 * 1024)
+        async with app.run_test(size=(140, 30)) as pilot:
+            await settle(pilot)
+            assert column(app, "program") == ["[bold]x[/nope]", "firefox", "nc", "ssh"]
+            assert column(app, "status") == ["ACTIVE"] * 4          # baseline is not NEW
+            assert column(app, "remote")[1] == "example.com"         # resolved hostname
+            assert column(app, "security") == ["Normal", "Normal", "! Suspicious", "Normal"]
+            # measured traffic is shown, unmeasured is "-" and never a made-up number
+            assert column(app, "in") == ["-", "5.0M", "-", "-"]
+            assert column(app, "out") == ["-", "2.0K", "-", "-"]
+            assert app.status_display.text.startswith("Active: 4 | New: 0 | Closed: 0 | Suspicious: 1")
+
+            # The security verdict must stay put on every following poll
+            for _ in range(5):
+                await settle(pilot, 1)
+                assert column(app, "security")[2] == "! Suspicious"
+
+            collector.specs = [FIREFOX, NC, dict(pid=50, name="curl", lp=50005, rp=80)]
+            await settle(pilot, 1)
+            assert list(zip(column(app, "program"), column(app, "status"))) == [
+                ("curl", "NEW"), ("firefox", "ACTIVE"), ("nc", "ACTIVE"),
+                ("[bold]x[/nope]", "CLOSED"), ("ssh", "CLOSED")]
+            assert "New: 1 | Closed: 2" in app.status_display.text
+    run(scenario())
+
+
+def test_search_modal_flow():
+    async def scenario():
+        app, _, _ = make_app([FIREFOX, SSH, NC])
+        async with app.run_test(size=(140, 30)) as pilot:
+            await settle(pilot)
+            await pilot.press("/")
+            await pilot.pause()
+            assert isinstance(app.screen, SearchModal)
+
+            await pilot.press("s", "u", "s")
+            await pilot.pause()
+            modal = app.screen
+            assert modal.suggestions[0][0] == "suspicious"
+            await pilot.press("tab")
+            await pilot.pause()
+            assert modal.query_one("#search_input").value == "suspicious"
+            await pilot.press("enter")
+            await pilot.pause()
+            assert not isinstance(app.screen, SearchModal)
+            assert app.current_search_filter == "suspicious"
+            assert column(app, "program") == ["nc"]
+            assert "Search: suspicious" in app.status_display.text
+
+            # Escape cancels and keeps the filter (and does not quit the app)
+            await pilot.press("/")
+            await pilot.pause()
+            await pilot.press("x", "escape")
+            await pilot.pause()
+            assert app.is_running and not isinstance(app.screen, SearchModal)
+            assert app.current_search_filter == "suspicious"
+
+            # Submitting an empty query clears it; arrow keys do not crash on an empty list
+            await pilot.press("/")
+            await pilot.pause()
+            for _ in range(len("suspicious")):
+                await pilot.press("backspace")
+            await pilot.press("z", "z", "z", "down", "up", "tab", "backspace", "backspace", "backspace", "enter")
+            await pilot.pause()
+            assert app.current_search_filter == ""
+            assert len(table_rows(app)) == 3
+
+            # Markup characters in a query must not break rendering
+            await pilot.press("/")
+            await pilot.pause()
+            await pilot.press(*"[/red] [::1]", "enter")
+            await pilot.pause()
+            assert app.current_search_filter == "[/red] [::1]"
+            assert table_rows(app) == []
+            await pilot.press("ctrl+l")
+            await pilot.pause()
+            assert app.current_search_filter == "" and len(table_rows(app)) == 3
+
+            # Multi-term search with completion of the last term
+            await pilot.press("/")
+            await pilot.pause()
+            await pilot.press(*"ssh out", "tab", "enter")
+            await pilot.pause()
+            assert app.current_search_filter == "ssh outbound"
+            assert column(app, "program") == ["ssh"]
+    run(scenario())
+
+
+def test_freeze_refresh_reset():
+    async def scenario():
+        app, collector, _ = make_app([FIREFOX, SSH])
+        async with app.run_test(size=(140, 30)) as pilot:
+            await settle(pilot)
+            await pilot.press("space")
+            await pilot.pause()
+            assert app.frozen and "FROZEN at" in app.status_display.text
+            assert app.status_display.has_class("frozen")
+
+            collector.specs = [FIREFOX, SSH, NC]
+            await settle(pilot, 3)
+            assert column(app, "program") == ["firefox", "ssh"]      # nothing changes while frozen
+
+            await pilot.press("space")
+            await settle(pilot, 1)
+            assert not app.frozen and "nc" in column(app, "program")
+            assert not app.status_display.has_class("frozen")
+
+            # r while frozen unfreezes and shows a temporary note
+            await pilot.press("space")
+            await pilot.pause()
+            await pilot.press("r")
+            await pilot.pause()
+            assert not app.frozen and "refreshed" in app.status_display.text
+
+            # R: everything forgotten, current connections are the new baseline
+            app.current_search_filter = "nc"
+            await pilot.press("R")
+            await pilot.pause()
+            assert app.current_search_filter == ""
+            assert column(app, "status") == ["ACTIVE"] * 3
+            assert "reset complete" in app.status_display.text
+    run(scenario())
+
+
+def test_poll_errors_do_not_crash():
+    async def scenario():
+        app, collector, _ = make_app([FIREFOX])
+        async with app.run_test(size=(140, 30)) as pilot:
+            await settle(pilot)
+            collector.error = PermissionError("no access")
+            await settle(pilot, 2)
+            assert app.is_running
+            assert "Error: PermissionError: no access" in app.status_display.text
+            assert column(app, "program") == ["firefox"]             # last good data stays
+            collector.error = None
+            await settle(pilot, 1)
+            assert "Error" not in app.status_display.text
+    run(scenario())
+
+
+def test_cursor_and_scroll_survive_updates():
+    async def scenario():
+        specs = [dict(pid=100 + i, name=f"proc{i:03d}", lp=40000 + i, rp=443) for i in range(100)]
+        app, collector, traffic = make_app(specs)
+        async with app.run_test(size=(140, 30)) as pilot:
+            await settle(pilot)
+            table = app.connection_table
+            await pilot.press(*["pagedown"] * 3)
+            await pilot.pause()
+            row, scroll = table.cursor_row, table.scroll_y
+            assert row > 20 and scroll > 0
+            program = column(app, "program")[row]
+
+            # Cell-only change: nothing moves
+            traffic.counters[("192.168.1.10", 40000, "93.184.216.34", 443)] = (1, 1)
+            await settle(pilot, 1)
+            assert (table.cursor_row, table.scroll_y) == (row, scroll)
+
+            # Rows appear above and one disappears: cursor follows its row, view stays
+            collector.specs = ([dict(pid=1, name="aaa-new", lp=30000, rp=443)] +
+                               [s for s in specs if s["name"] != "proc005"])
+            await settle(pilot, 1)
+            await pilot.pause()
+            assert column(app, "program")[table.cursor_row] == program
+            assert abs(table.scroll_y - scroll) <= 2
+
+            # The row under the cursor closes and later disappears: cursor stays in range
+            collector.specs = [s for s in collector.specs if s["name"] != program]
+            await settle(pilot, 1)
+            assert column(app, "program")[table.cursor_row] == program    # shown as CLOSED
+            collector.specs = collector.specs[:3]
+            await settle(pilot, 1)
+            assert 0 <= table.cursor_row < table.row_count
+    run(scenario())
+
+
+def test_resize_and_quit():
+    async def scenario():
+        app, _, _ = make_app([FIREFOX, SSH], debug=True)
+        async with app.run_test(size=(200, 30)) as pilot:
+            await settle(pilot)
+            wide = app.connection_table._widths
+            if not hasattr(pilot, "resize_terminal"):   # older Textual
+                await pilot.press("q")
+                return
+            await pilot.resize_terminal(90, 20)
+            await pilot.pause()
+            assert app.connection_table._widths != wide
+            assert column(app, "program") == ["firefox", "ssh"]
+            await pilot.resize_terminal(20, 5)
+            await pilot.pause()
+            assert app.is_running
+            await pilot.press("q")
+            await pilot.pause()
+        assert app.dns_resolver.closed and app.return_code in (0, None)
+    run(scenario())
+
+
+def test_cli_filter_applies_in_tui():
+    async def scenario():
+        app, _, _ = make_app([FIREFOX, SSH, NC], filter_alert=["suspicious"])
+        async with app.run_test(size=(140, 30)) as pilot:
+            await settle(pilot)
+            assert column(app, "program") == ["nc"]
+    run(scenario())

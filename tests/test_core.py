@@ -1,0 +1,449 @@
+"""Unit tests for the non-UI modules"""
+import json
+
+import pytest
+
+from collector import parse_lsof_output
+from connection import Connection, normalize_ip
+from dns_resolver import DNSResolver
+from filters import ConnectionFilter, FilterError, matches_search, parse_int_ranges
+from helpers import FakeCollector, FakeTraffic, make_conn
+from security import SecurityConfigError, SecurityMonitor, ThreatIntelligence, compile_condition
+from tracker import ConnectionTracker
+from traffic import TrafficMonitor, parse_nettop_output, parse_ss_output
+from utils import ExportError, export_alerts, export_connections
+
+
+# ---------------------------------------------------------------- connection
+
+@pytest.mark.parametrize("raw,expected", [
+    ("[::1]", "::1"),
+    ("fe80::1%eth0", "fe80::1"),
+    ("::ffff:1.2.3.4", "1.2.3.4"),
+    ("2001:0db8:0000:0000:0000:0000:0000:0001", "2001:db8::1"),
+    ("10.0.0.1", "10.0.0.1"),
+    ("*", "*"),
+    ("", ""),
+])
+def test_normalize_ip(raw, expected):
+    assert normalize_ip(raw) == expected
+
+
+def test_direction_explicit_beats_heuristic():
+    assert Connection(1, "a", 22, "b", 50000, "sshd").direction == "in"
+    assert Connection(1, "a", 22, "b", 50000, "sshd", direction="out").direction == "out"
+    assert Connection(1, "a", 50000, "b", 443, "curl").direction == "out"
+
+
+# ----------------------------------------------------------------- collector
+
+LSOF = """COMMAND     PID USER   FD   TYPE DEVICE SIZE/OFF NODE NAME
+Google\\x20Chrome 1220 me 25u IPv4 0x1 0t0 TCP 192.168.1.156:61974->40.114.178.124:443 (ESTABLISHED)
+Google\\x20Chrome 1220 me 26u IPv6 0x2 0t0 TCP [2a02::1]:61726->[2a00:1450::2003]:443 (ESTABLISHED)
+sshd        400 root 3u IPv4 0x3 0t0 TCP *:22 (LISTEN)
+sshd        401 root 4u IPv4 0x4 0t0 TCP 192.168.1.156:22->192.168.1.50:51000 (ESTABLISHED)
+mDNSRespo   300 me 6u IPv4 0x5 0t0 UDP *:5353
+garbage line
+"""
+
+
+def test_parse_lsof_output():
+    conns, listening = parse_lsof_output(LSOF)
+    assert listening == {'tcp': {22}, 'udp': {5353}}
+    assert [(c['name'], c['lip'], c['lp'], c['rip'], c['rp']) for c in conns] == [
+        ("Google Chrome", "192.168.1.156", 61974, "40.114.178.124", 443),
+        ("Google Chrome", "2a02::1", 61726, "2a00:1450::2003", 443),
+        ("sshd", "192.168.1.156", 22, "192.168.1.50", 51000),
+    ]
+
+
+# ------------------------------------------------------------------- traffic
+
+SS = """ESTAB 0 0 192.168.1.135:39520 34.128.128.0:443
+\t cubic wscale:8,7 rto:208 bytes_sent:2315 bytes_acked:2316 bytes_received:1920 segs_out:7
+ESTAB 0 0 [2a02::1]:34654 [2607:6bc0::10]:443
+\t cubic bytes_acked:100 bytes_received:200
+ESTAB 0 0 [::ffff:10.0.0.1]:8080 [::ffff:10.0.0.2]:40000
+\t cubic bytes_sent:5 bytes_received:6
+ESTAB 0 0 10.0.0.1:1 10.0.0.2:2
+\t cubic wscale:8,7
+SYN-SENT 0 1 10.0.0.1:3 10.0.0.2:4 cubic bytes_acked:7 bytes_received:8
+"""
+
+
+def test_parse_ss_output():
+    assert parse_ss_output(SS) == {
+        ("192.168.1.135", 39520, "34.128.128.0", 443): (2316, 1920),
+        ("2a02::1", 34654, "2607:6bc0::10", 443): (100, 200),
+        ("10.0.0.1", 8080, "10.0.0.2", 40000): (5, 6),
+        ("10.0.0.1", 3, "10.0.0.2", 4): (7, 8),   # one-line (-O) format
+    }
+    assert parse_ss_output("") == {}
+
+
+def test_parse_nettop_output():
+    out = (",bytes_in,bytes_out,\n"
+           "apsd.85,5000,6000,\n"
+           "tcp4 192.168.1.10:49152<->17.57.144.10:5223,1234,567,\n"
+           "tcp6 fe80::1%en0.52344<->2a00::5.443,10,20,\n"
+           "udp4 *:5353<->*:*,1,2,\n")
+    assert parse_nettop_output(out) == {
+        ("192.168.1.10", 49152, "17.57.144.10", 5223): (567, 1234),
+        ("fe80::1", 52344, "2a00::5", 443): (20, 10),
+    }
+
+
+def test_traffic_monitor_never_invents_numbers(monkeypatch):
+    monitor = TrafficMonitor()
+    monitor.available = True
+    conn = make_conn()
+    key4 = (conn.lip, conn.lp, conn.rip, conn.rp)
+
+    monkeypatch.setattr(monitor, "_collect", lambda: {})
+    monitor.update({conn.key: conn})
+    assert (conn.traffic_measured, conn.bytes_sent, conn.bytes_received) == (False, 0, 0)
+
+    monkeypatch.setattr(monitor, "_collect", lambda: {key4: (10, 20)})
+    monitor.update({conn.key: conn})
+    assert (conn.traffic_measured, conn.bytes_sent, conn.bytes_received) == (True, 10, 20)
+
+    # A fresh object for the same socket keeps the last real value if a poll misses it
+    again = make_conn()
+    monkeypatch.setattr(monitor, "_collect", lambda: {})
+    monitor.update({again.key: again})
+    assert (again.traffic_measured, again.bytes_sent) == (True, 10)
+
+    monitor.update({})
+    assert monitor.traffic_history == {} and monitor._last == {}
+
+
+def test_traffic_monitor_disables_itself_when_tool_is_missing(monkeypatch):
+    import subprocess
+    monitor = TrafficMonitor()
+    monitor.available = True
+    monitor.platform = 'Linux'
+
+    def boom(*a, **k):
+        raise FileNotFoundError("ss")
+    monkeypatch.setattr(subprocess, "run", boom)
+    for _ in range(3):
+        monitor.update({})
+    assert monitor.available is False
+
+
+# ------------------------------------------------------------------ security
+
+def test_compile_condition_whitelist():
+    cond = compile_condition("(conn.process_name in ['bash', 'sh']) and conn.rp % 1000 == 22")
+    assert cond(make_conn(name="sh", rp=2022)) is True
+    assert cond(make_conn(name="curl", rp=2022)) is False
+    assert compile_condition("conn.process_name.lower().startswith('py')")(make_conn(name="Python")) is True
+    for bad in ("__import__('os').system('id')", "conn.__class__", "open('/etc/passwd')",
+                "[c for c in conn.rip]", "(lambda: 1)()", "conn.rp.bit_length()", "", "1 +"):
+        with pytest.raises(ValueError):
+            compile_condition(bad)
+
+
+def test_security_flags_are_stable_on_every_check():
+    """The verdict must not depend on when or how often a connection is analyzed"""
+    monitor = SecurityMonitor(quiet=True)
+    for _ in range(3):
+        conn = make_conn(name="nc", rp=4444)      # fresh object each poll, like the collector
+        alerts_before = len(monitor.alert_history)
+        monitor.check_connections({conn.key: conn})
+        assert conn.suspicious and conn.threat_level == 1
+        assert "Suspicious port" in conn.notes
+    assert len(monitor.alert_history) == 1         # but only one alert
+
+
+def test_malicious_ip_keeps_level_two(tmp_path):
+    cfg = tmp_path / "sec.json"
+    cfg.write_text(json.dumps({"malicious_ips": ["203.0.113.45", "not-an-ip"]}))
+    monitor = SecurityMonitor(str(cfg), quiet=True)
+    for _ in range(2):
+        conn = make_conn(name="firefox", rip="203.0.113.45")
+        monitor.check_connections({conn.key: conn})
+        assert conn.threat_level == 2
+    assert monitor.alert_history[0]['level'] == 'critical'
+
+
+def test_ssh_is_not_a_shell():
+    intel = ThreatIntelligence()
+    assert not intel._is_unusual_subprocess_connection(make_conn(name="ssh"))
+    assert not intel._is_unusual_subprocess_connection(make_conn(name="dbus-launch"))
+    assert intel._is_unusual_subprocess_connection(make_conn(name="bash"))
+    assert intel._is_unusual_subprocess_connection(make_conn(name="python3.13"))
+
+
+def test_trusted_process_and_custom_rules(tmp_path):
+    cfg = tmp_path / "sec.yaml"
+    cfg.write_text(
+        "trusted_processes: [nc]\n"
+        "custom_rules:\n"
+        "  - {name: High, condition: 'conn.rp > 50000', threat_level: 1, exceptions: [torrent]}\n"
+        "  - {name: Evil, condition: '__import__(\"os\")', threat_level: 2}\n"
+        "  - {name: Broken}\n")
+    intel = ThreatIntelligence(str(cfg))
+    assert [r['name'] for r in intel.rules][-1] == "High"   # Evil and Broken were rejected
+
+    trusted = make_conn(name="nc", rp=4444)
+    intel.analyze_connection(trusted)
+    assert not trusted.suspicious and trusted.notes == "Trusted process"
+
+    high = make_conn(name="firefox", rp=60000)
+    intel.analyze_connection(high)
+    assert high.suspicious and "High" in high.notes
+
+    excepted = make_conn(name="qbittorrent", rp=60000)
+    intel.analyze_connection(excepted)
+    assert "High" not in excepted.notes
+
+
+def test_bad_security_config_is_an_error(tmp_path):
+    with pytest.raises(SecurityConfigError):
+        ThreatIntelligence(str(tmp_path / "missing.yaml"))
+    bad = tmp_path / "bad.json"
+    bad.write_text("{nope")
+    with pytest.raises(SecurityConfigError):
+        ThreatIntelligence(str(bad))
+    other = tmp_path / "rules.txt"
+    other.write_text("x")
+    with pytest.raises(SecurityConfigError):
+        ThreatIntelligence(str(other))
+    lst = tmp_path / "list.json"
+    lst.write_text("[1, 2]")
+    with pytest.raises(SecurityConfigError):
+        ThreatIntelligence(str(lst))
+
+
+def test_shipped_default_config_loads():
+    import os
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "default_security.yaml")
+    intel = ThreatIntelligence(path)
+    names = [r['name'] for r in intel.rules]
+    assert "High-port scanning" in names and "Non-standard shell port connection" in names
+
+
+# ------------------------------------------------------------------- filters
+
+def test_parse_int_ranges():
+    assert parse_int_ranges("80, 443,8000-8002", 0, 65535, "port") == [range(80, 81), range(443, 444), range(8000, 8003)]
+    for bad in ("abc", "90-80", "70000", "", ",", "1-2-3", "-5"):
+        with pytest.raises(FilterError):
+            parse_int_ranges(bad, 0, 65535, "port")
+
+
+def test_connection_filter():
+    conn = make_conn(pid=1234, name="Firefox", rip="192.168.1.20", rp=8443, direction="out")
+    assert ConnectionFilter.from_config({}).matches(conn)
+    assert not ConnectionFilter.from_config({}).active
+
+    def f(**cfg):
+        return ConnectionFilter.from_config(cfg).matches(conn)
+    assert f(filter_process="1-2000") and not f(filter_process="1-500")
+    assert f(filter_name="fire,chrome") and not f(filter_name="chrome")
+    assert f(filter_port="443,8000-8999") and not f(filter_port="443")
+    assert f(filter_ip="192.168.1.0/24") and f(filter_ip="10.0.0.1,192.168.1.20")
+    assert not f(filter_ip="10.0.0.0/8") and not f(filter_ip="2001:db8::/32")
+    assert f(filter_connection="out") and not f(filter_connection="in")
+    assert f(filter_alert=["normal"]) and not f(filter_alert=["suspicious", "malicious"])
+    conn.suspicious, conn.threat_level = True, 2
+    assert f(filter_alert=["suspicious,malicious"]) and not f(filter_alert=["normal"])
+
+    for bad in ({"filter_ip": "999.1.1.1"}, {"filter_port": "x"}, {"filter_alert": ["weird"]},
+                {"filter_process": "a-b"}, {"filter_name": " , "}):
+        with pytest.raises(FilterError):
+            ConnectionFilter.from_config(bad)
+
+
+def test_matches_search():
+    conn = make_conn(pid=1234, name="com.apple.Safari", lip="fe80::1", lp=50123,
+                     rip="2a00:1450::200e", rp=443, direction="out")
+    host = "fra16s50-in-x0e.1e100.net"
+
+    def m(query, status="active"):
+        return matches_search(conn, query, status, host)
+
+    assert m("") and m("   ")
+    assert m("safari") and m("com.apple") and m("name:safari") and not m("firefox")
+    assert m("443") and m("port:443") and not m("port:501") and not m("port:80") and not m("80")
+    assert m("pid:123") and m("1234") and not m("pid:99")
+    assert m("ipv6:2a00") and m("ipv6:fe80") and m("ip:1450") and m("2a00:1450")
+    assert not m("ipv4:2a00") and not m("ipv6:")
+    assert m("host:1e100") and m("1e100.net") and not m("host:example")
+    assert m("active") and not m("new") and m("new", status="new") and not m("active", status=None)
+    assert m("outbound") and m("out") and not m("inbound")
+    assert m("normal") and not m("suspicious") and not m("trusted")
+    assert m("safari 443 outbound") and not m("safari 80")
+
+    conn.suspicious, conn.threat_level = True, 1
+    assert m("suspicious") and not m("malicious") and not m("normal")
+    conn.threat_level = 2
+    assert m("malicious") and not m("suspicious")
+
+    v4 = make_conn(rip="10.1.2.3", lip="10.0.0.5")
+    assert matches_search(v4, "ipv4:10.1") and not matches_search(v4, "ipv6:10")
+
+
+# ------------------------------------------------------------------- tracker
+
+A = dict(pid=1, name="awget", lp=50001, rp=443)
+B = dict(pid=2, name="beta", lp=50002, rp=22)
+C = dict(pid=3, name="nc", lp=50003, rp=4444)
+
+
+def make_tracker(specs, **config):
+    collector = FakeCollector(specs)
+    config = {"delay_new": 10, "delay_closed": 10, **config}
+    tracker = ConnectionTracker(config, collector=collector, traffic_monitor=FakeTraffic(),
+                                security_monitor=SecurityMonitor(quiet=True))
+    return tracker, collector
+
+
+def statuses(view):
+    return [(r.conn.process_name, r.status) for r in view.rows]
+
+
+def test_tracker_lifecycle():
+    tracker, collector = make_tracker([A, B])
+
+    tracker.poll(now=1000)
+    # What is already there at startup is the baseline, not "new"
+    assert statuses(tracker.view(now=1000)) == [("awget", "ACTIVE"), ("beta", "ACTIVE")]
+
+    collector.specs = [A, C]
+    tracker.poll(now=1001)
+    view = tracker.view(now=1001)
+    assert statuses(view) == [("nc", "NEW"), ("awget", "ACTIVE"), ("beta", "CLOSED")]
+    assert (view.active, view.new, view.closed, view.suspicious) == (2, 1, 1, 1)
+
+    # first_seen survives the object being rebuilt on every poll
+    tracker.poll(now=1005)
+    alpha = next(r.conn for r in tracker.view(now=1005).rows if r.conn.process_name == "awget")
+    assert alpha.first_seen == 1000 and alpha.last_seen == 1005 and alpha.duration == 5
+
+    tracker.poll(now=1012)
+    assert statuses(tracker.view(now=1012)) == [("awget", "ACTIVE"), ("nc", "ACTIVE")]
+    assert tracker.new_connections == {} and tracker.closed_connections == {}   # pruned
+
+    # A closed connection that comes back is active again, not listed twice
+    collector.specs = [A]
+    tracker.poll(now=1013)
+    collector.specs = [A, C]
+    tracker.poll(now=1014)
+    assert statuses(tracker.view(now=1014)) == [("nc", "NEW"), ("awget", "ACTIVE")]
+
+
+def test_tracker_view_filters_and_search():
+    tracker, _ = make_tracker([A, B, C])
+    tracker.poll(now=1000)
+    only_ssh = ConnectionFilter.from_config({"filter_port": "22"})
+    assert statuses(tracker.view(now=1000, conn_filter=only_ssh)) == [("beta", "ACTIVE")]
+    assert statuses(tracker.view(now=1000, search="suspicious")) == [("nc", "ACTIVE")]
+    view = tracker.view(now=1000, search="host:example",
+                        resolve=lambda ip: "www.example.com" if ip else ip)
+    assert len(view.rows) == 3
+
+
+def test_tracker_pause_and_reset():
+    tracker, collector = make_tracker([A])
+    tracker.poll(now=1000)
+    tracker.paused = True
+    collector.specs = [A, B]
+    tracker.poll(now=1001)
+    assert statuses(tracker.view(now=1001)) == [("awget", "ACTIVE")]
+    tracker.paused = False
+    tracker.poll(now=1002)
+    assert ("beta", "NEW") in statuses(tracker.view(now=1002))
+
+    tracker.reset()
+    assert tracker.view(now=1003).rows == []
+    tracker.poll(now=1003)
+    assert statuses(tracker.view(now=1003)) == [("awget", "ACTIVE"), ("beta", "ACTIVE")]
+
+
+def test_tracker_poll_error_keeps_state():
+    tracker, collector = make_tracker([A])
+    tracker.poll(now=1000)
+    collector.error = RuntimeError("boom")
+    with pytest.raises(RuntimeError):
+        tracker.poll(now=1001)
+    assert statuses(tracker.view(now=1001)) == [("awget", "ACTIVE")]
+    collector.error = None
+    tracker.poll(now=1002)   # lock was released
+
+
+# ----------------------------------------------------------------------- dns
+
+def test_dns_resolver_is_non_blocking(monkeypatch):
+    import threading
+    import time
+    release = threading.Event()
+
+    def slow(ip):
+        release.wait(5)
+        return f"host-{ip}"
+    monkeypatch.setattr(DNSResolver, "_resolve_dns", staticmethod(slow))
+
+    resolver = DNSResolver(max_workers=2)
+    start = time.time()
+    assert resolver.resolve("1.1.1.1") == "1.1.1.1"
+    assert resolver.resolve("1.1.1.1") == "1.1.1.1"
+    assert time.time() - start < 0.5
+    release.set()
+    for _ in range(100):
+        if resolver.resolve("1.1.1.1") != "1.1.1.1":
+            break
+        time.sleep(0.02)
+    assert resolver.resolve("1.1.1.1") == "host-1.1.1.1"
+    resolver.shutdown()
+    assert resolver.resolve("2.2.2.2") == "2.2.2.2"
+
+    assert DNSResolver(enable_resolution=False).resolve("9.9.9.9") == "9.9.9.9"
+
+
+# -------------------------------------------------------------------- export
+
+def test_exports(tmp_path):
+    conn = make_conn(name="nc", rp=4444)
+    monitor = SecurityMonitor(quiet=True)
+    monitor.check_connections({conn.key: conn})
+    conns = {conn.key: conn}
+
+    for fmt in ("csv", "json", "yaml"):
+        path = tmp_path / f"out.{fmt}"
+        assert export_connections(conns, str(path), fmt) == 1
+        assert "4444" in path.read_text()
+    assert export_connections({}, str(tmp_path / "empty.json"), "json") == 0
+    assert json.loads((tmp_path / "empty.json").read_text()) == []
+
+    apath = tmp_path / "alerts.yaml"
+    assert export_alerts(monitor.alert_history, str(apath), "yaml") == 1
+    import yaml
+    loaded = yaml.safe_load(apath.read_text())
+    assert loaded[0]["details"]["connection_key"] == list(conn.key)
+
+    with pytest.raises(ExportError):
+        export_connections(conns, str(tmp_path / "no" / "dir" / "x.csv"), "csv")
+    with pytest.raises(ExportError):
+        export_connections(conns, str(tmp_path / "x.bin"), "xml")
+
+
+def test_cli_validation_and_export(tmp_path, monkeypatch, capsys):
+    import wtfcalls
+    for argv in (["-ft", "abc"], ["-e", "csv"], ["-o", "x"], ["-c", "missing.yaml"],
+                 ["-4", "-6"], ["-p", "0"], ["-d", "-1"], ["-fa", "bogus"]):
+        with pytest.raises(SystemExit) as exc:
+            wtfcalls.parse_arguments(argv)
+        assert exc.value.code == 2
+
+    collector = FakeCollector([A, C])
+    monkeypatch.setattr(wtfcalls, "ConnectionTracker",
+                        lambda config, **kw: ConnectionTracker(config, collector=collector,
+                                                               traffic_monitor=FakeTraffic(), **kw))
+    out, alerts = tmp_path / "c.json", tmp_path / "a.json"
+    assert wtfcalls.main(["-e", "json", "-o", str(out), "-a", str(alerts), "-fn", "nc"]) == 0
+    assert [c["process_name"] for c in json.loads(out.read_text())] == ["nc"]
+    exported = json.loads(alerts.read_text())
+    assert len(exported) == 1 and exported[0]["details"]["remote_port"] == 4444
+    assert "Exported 1 connections" in capsys.readouterr().out

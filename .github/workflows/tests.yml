@@ -1,0 +1,43 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  pytest:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python: ["3.9", "3.13"]
+        textual: [""]
+        include:
+          # Oldest supported Textual
+          - os: ubuntu-latest
+            python: "3.12"
+            textual: "==0.50.0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pytest
+          if [ -n "${{ matrix.textual }}" ]; then pip install "textual${{ matrix.textual }}"; fi
+      - name: Tests
+        run: python -m pytest tests -v
+      - name: Export smoke test
+        run: |
+          python wtfcalls.py -e json -o connections.json
+          python wtfcalls.py -a alerts.json
+          python -c "import json; c = json.load(open('connections.json')); print(len(c), 'connections'); print(sum(x['traffic_measured'] for x in c), 'with traffic counters')"
+      - name: Tool output samples (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          echo "--- nettop"; nettop -L 1 -n -x -J bytes_in,bytes_out | head -40 || true
+          echo "--- lsof"; lsof +c0 -i -n -P | head -40 || true

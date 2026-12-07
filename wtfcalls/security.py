@@ -12,6 +12,8 @@ import logging
 import ipaddress
 from typing import Callable, Dict, List, Set
 
+from .logfile import LogFileHandler
+
 logger = logging.getLogger("wtfcalls.security")
 
 SECURITY_LOG_FILE = "wtfcalls_security.log"
@@ -391,8 +393,8 @@ class SecurityMonitor:
 
         if not any(getattr(h, '_wtfcalls_file', False) for h in logger.handlers):
             try:
-                # delay=True: the file is only created when the first alert is written
-                file_handler = logging.FileHandler(SECURITY_LOG_FILE, mode="a", delay=True)
+                # The file is only created when the first alert is written
+                file_handler = LogFileHandler(SECURITY_LOG_FILE)
                 file_handler._wtfcalls_file = True
                 file_handler.setFormatter(logging.Formatter(
                     '%(asctime)s [%(levelname)s] %(message)s',

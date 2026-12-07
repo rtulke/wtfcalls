@@ -18,7 +18,8 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Vertical
 from textual.screen import ModalScreen
-from textual.widgets import DataTable, Footer, Header, Input, Label, OptionList, Static
+from textual.widgets import (DataTable, Footer, Header, Input, Label, OptionList, RichLog,
+                             Static)
 from textual.widgets.option_list import Option
 
 from .chart import (GUTTER, IN_STYLE, MODE_LABELS, MODES, OUT_STYLE, RANGES, render_chart,
@@ -28,6 +29,8 @@ from .filters import ConnectionFilter, security_label
 from .pacing import AutoInterval
 from .process_control import (ProcessControlError, ProcessTarget, close_connection,
                              describe_process, list_open_files, resolve_target, signal_target)
+from .trace import (CATEGORIES, CATEGORY_KEYS, CATEGORY_LABELS, PERMISSION_HINT,
+                    TRACE_ENVIRONMENT, TraceError, is_permission_error, style_line, trace_command)
 from .tracker import STATUS_ACTIVE, STATUS_CLOSED, STATUS_NEW, ConnectionTracker
 from .utils import ExportError, export_connections
 
@@ -1316,6 +1319,195 @@ class ChartScreen(ModalScreen):
         self.dismiss(None)
 
 
+class TraceScreen(ModalScreen):
+    """Live system calls of one process (strace). Closing the screen detaches."""
+
+    CSS = """
+    TraceScreen {
+        align: center middle;
+    }
+
+    #trace_dialog {
+        width: 100%;
+        height: 100%;
+        border: solid $accent;
+        background: $surface;
+    }
+
+    #trace_title, #trace_help {
+        height: auto;
+        padding: 0 1;
+    }
+
+    #trace_title {
+        text-style: bold;
+    }
+
+    #trace_log {
+        height: 1fr;
+        padding: 0 1;
+        background: $surface;
+    }
+    """
+
+    BINDINGS = [
+        Binding("escape", "close", "Close"),
+        Binding("q", "close", "Close", show=False),
+        Binding("T", "close", "Close", show=False),
+        Binding("space", "toggle_pause", "Pause"),
+        Binding("c", "clear", "Clear"),
+        Binding("n", "set_category('network')", "Network"),
+        Binding("f", "set_category('file')", "Files"),
+        Binding("p", "set_category('process')", "Processes"),
+        Binding("a", "set_category('all')", "All calls"),
+    ]
+
+    MAX_LINES = 5000          # kept in the log
+    MAX_PENDING = 20000       # waiting to be shown; beyond that lines are dropped
+    FLUSH_INTERVAL = 0.1
+    FLUSH_LINES = 400         # shown per flush, so a flood cannot stall the interface
+
+    def __init__(self, subject: str, pid: int, build_command=trace_command,
+                 category: str = "network"):
+        super().__init__()
+        self.subject = subject
+        self.pid = pid
+        self.build_command = build_command    # (pid, category) -> command line
+        self.category = category if category in CATEGORY_KEYS else "network"
+        self.paused = False
+        self.lines = 0            # lines received since the last clear
+        self.dropped = 0
+        self.state = "starting"
+        self.title_text = ""
+        self._pending: List[str] = []
+        self._process = None
+        self._hinted = False
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="trace_dialog"):
+            yield Static(Text(""), id="trace_title")
+            yield RichLog(id="trace_log", max_lines=self.MAX_LINES, wrap=False,
+                          highlight=False, markup=False, auto_scroll=True)
+            yield Static(Text(""), id="trace_help")
+
+    def on_mount(self) -> None:
+        self.query_one("#trace_log", RichLog).focus()
+        self._start()
+        self.set_interval(self.FLUSH_INTERVAL, self._flush)
+
+    def on_unmount(self) -> None:
+        self._stop()
+
+    # ------------------------------------------------------- the tracer
+
+    def _start(self) -> None:
+        self._stop()
+        self.state = "starting"
+        self._hinted = False
+        # exclusive: a previous tracer of this screen is cancelled
+        self.run_worker(self._trace(self.category), exclusive=True, group="trace")
+        self._render_title()
+
+    def _stop(self) -> None:
+        process, self._process = self._process, None
+        if process is not None and process.returncode is None:
+            try:
+                process.terminate()   # strace detaches from the process and exits
+            except ProcessLookupError:
+                pass
+
+    async def _trace(self, category: str) -> None:
+        process = None
+        try:
+            command = self.build_command(self.pid, category)
+            process = await asyncio.create_subprocess_exec(
+                *command, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE, limit=1024 * 1024,
+                env=dict(os.environ, **TRACE_ENVIRONMENT))
+            self._process = process
+            self.state = "running"
+            while True:
+                try:
+                    raw = await process.stderr.readline()
+                except ValueError:
+                    continue          # a line longer than the limit: skip it
+                if not raw:
+                    break
+                self._receive(raw.decode(errors='replace').rstrip('\n'))
+            code = await process.wait()
+            self.state = "ended" if code == 0 else f"ended (exit code {code})"
+        except (TraceError, OSError) as exc:
+            self._receive(f"strace: {exc}")
+            self.state = "failed"
+        finally:
+            if process is not None and process.returncode is None:
+                try:
+                    process.terminate()
+                except ProcessLookupError:
+                    pass
+
+    def _receive(self, line: str) -> None:
+        self.lines += 1
+        if len(self._pending) >= self.MAX_PENDING:
+            self.dropped += 1
+            return
+        self._pending.append(line)
+        if is_permission_error(line) and not self._hinted:
+            self._hinted = True
+            self._pending.append("strace: " + PERMISSION_HINT)
+
+    def _flush(self) -> None:
+        """Move received lines into the log (unless paused) and update the title"""
+        if not self.paused and self._pending:
+            batch, self._pending = self._pending[:self.FLUSH_LINES], self._pending[self.FLUSH_LINES:]
+            log = self.query_one("#trace_log", RichLog)
+            for line in batch:
+                log.write(style_line(line))
+        self._render_title()
+
+    def _render_title(self) -> None:
+        parts = [f"Trace: {self.subject}", CATEGORY_LABELS[self.category], self.state,
+                 f"{self.lines} lines"]
+        if self.dropped:
+            parts.append(f"{self.dropped} dropped")
+        if self.paused:
+            parts.append(f"PAUSED ({len(self._pending)} waiting)")
+        title = "  |  ".join(parts)
+        if title != self.title_text:
+            self.title_text = title
+            self.query_one("#trace_title", Static).update(Text(title))
+            help_text = Text("", style="dim")
+            for key, (name, label, _) in zip("nfpa", CATEGORIES):
+                help_text.append(f" {key} {label} ",
+                                 style="reverse bold" if name == self.category else "dim")
+            help_text.append("   Space pause   c clear   Esc close (detaches)", style="dim")
+            self.query_one("#trace_help", Static).update(help_text)
+
+    # ---------------------------------------------------------- actions
+
+    def action_set_category(self, category: str) -> None:
+        if category == self.category:
+            return
+        self.category = category
+        self._pending.clear()
+        self._receive(f"strace: now tracing: {CATEGORY_LABELS[category]}")
+        self._start()
+
+    def action_toggle_pause(self) -> None:
+        self.paused = not self.paused
+        self._render_title()
+
+    def action_clear(self) -> None:
+        self._pending.clear()
+        self.lines = self.dropped = 0
+        self.query_one("#trace_log", RichLog).clear()
+        self._render_title()
+
+    def action_close(self) -> None:
+        self._stop()
+        self.dismiss(None)
+
+
 class DebugDisplay(Static):
     """Shows the most recent debug messages (--debug)"""
 
@@ -1397,6 +1589,7 @@ class WTFCallsApp(App):
         Binding("a", "show_alerts", "Alerts"),
         Binding("l", "show_listening", "Listening"),
         Binding("o", "show_open_files", "Files"),
+        Binding("T", "trace_process", "Trace"),
         Binding("g", "toggle_group", "Group"),
         Binding("x", "close_connection", "Cut", show=False),
     ]
@@ -1427,6 +1620,7 @@ class WTFCallsApp(App):
         # False when the connections are not real (demo): the PIDs must not be
         # signalled or inspected
         self.allow_kill = allow_kill
+        self.trace_command = trace_command    # (pid, category) -> strace command line
 
         self._poll_lock = asyncio.Lock()
         self._error = ""
@@ -1913,6 +2107,20 @@ class WTFCallsApp(App):
             self.flash(str(exc), 5.0)
             return
         self.push_screen(OpenFilesScreen(target, files))
+
+    def action_trace_process(self) -> None:
+        """Show the system calls of the selected connection's process as they happen"""
+        selected = self._selected_process("Tracing", for_signal=False)
+        if selected is None:
+            return
+        _, target = selected
+        try:
+            self.trace_command(target.pid, "network")   # can it be traced at all?
+        except TraceError as exc:
+            self.flash(str(exc), 5.0)
+            return
+        logger.info("Tracing %s on user request", target.describe())
+        self.push_screen(TraceScreen(target.describe(), target.pid, self.trace_command))
 
     def action_kill_process(self) -> None:
         """Ask for confirmation, then signal the process of the selected connection"""

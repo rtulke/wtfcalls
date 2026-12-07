@@ -13,6 +13,7 @@
 - **Traffic Monitoring**: Real per-connection byte counters, as totals or bytes per second
 - **Traffic Charts**: In/out over time for everything or a single process, from the last minute up to four weeks
 - **Process Control**: Terminate the process behind a connection (with confirmation)
+- **Process Tracing**: Watch the system calls of a process live (strace, Linux)
 - **Export Capabilities**: Export connection data and security alerts in CSV, JSON, or YAML format
 - **Compatibility**: Linux (tested) and macOS (traffic counters and the non-root fallback are untested there)
 
@@ -101,6 +102,7 @@ work without activating it first. Run it as root to see the connections of all u
 | `PgUp` / `PgDn` | Move 10 rows |
 | `Home` / `End` | First / last row |
 | `o` | Open files of the selected connection's process |
+| `T` | Trace the system calls of the selected connection's process live (strace, see below) |
 | `k` | Terminate the process of the selected connection: asks first, then `y` = SIGTERM, `K` = SIGKILL |
 | `x` | Close only the selected TCP connection, the process keeps running (asks first; Linux, needs root) |
 | `Space` | Freeze / unfreeze the display |
@@ -136,6 +138,25 @@ the process of the selected row (in the grouped view: the selected process).
 The chart moves with every refresh; the automatic interval stays at its fastest while a chart
 is open. The history is kept in memory only: it starts when wtfcalls starts and `R` clears it.
 Only sockets with real byte counters are included (see below).
+
+### Tracing a process
+
+`T` attaches `strace` to the process of the selected connection (including its threads and
+children) and shows its system calls as they happen: which addresses it connects to, what it
+sends and receives, which files it opens. File descriptors are shown with what they are (path,
+or both ends of a socket). Failed calls are red.
+
+| Key | Action |
+| --- | --- |
+| `n` / `f` / `p` / `a` | Show network calls (default), file calls, process and signal calls, or all calls |
+| `Space` | Pause the display (lines keep being collected) |
+| `c` | Clear |
+| `Esc` | Close and detach from the process |
+
+Linux only and `strace` must be installed. Attaching to a running process usually needs root
+(`sudo ./wtfcalls.py`); for your own processes it also works with `kernel.yama.ptrace_scope=0`.
+A traced process runs slower while the trace is open, and a process can only be traced by one
+tool at a time.
 
 ### Traffic columns
 
@@ -191,14 +212,23 @@ wtfcalls/                     # The package
 ├── history.py                # Traffic over time (total and per process)
 ├── chart.py                  # Draws the traffic charts
 ├── security.py               # Security rules and alerts
+├── trace.py                  # System call tracing (strace)
 ├── process_control.py        # Process context, open files, kill, closing a connection
 ├── dns_resolver.py           # DNS resolution handling
+├── logfile.py                # Log file handler with fallback directory
 ├── utils.py                  # Export functions
 └── logger.py                 # Syslog logging (currently unused)
 default_security.yaml         # Example security rules
 demo/                         # Synthetic demo (demo_app.py) and VHS tape for the recording
 tests/                        # pytest suite
 ```
+
+## Log files
+
+`wtfcalls_security.log` (security alerts) and `wtfcalls.log` (warnings, errors, `--debug`) are
+written to the current directory, and only once there is something to log. If that directory
+cannot be written to (for example a network share that does not accept root), they go to
+`~/.local/state/wtfcalls/` instead (`$XDG_STATE_HOME/wtfcalls/` if set).
 
 ## Tests
 

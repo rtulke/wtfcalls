@@ -9,6 +9,7 @@ import os
 import sys
 
 from .filters import ConnectionFilter, FilterError
+from .logfile import LogFileHandler
 from .security import SecurityConfigError, SecurityMonitor
 from .tracker import ConnectionTracker
 from .utils import ExportError, alert_format_for, export_alerts, export_connections
@@ -16,14 +17,23 @@ from .utils import ExportError, alert_format_for, export_alerts, export_connecti
 LOG_FILE = "wtfcalls.log"
 
 
+_log_handler = None
+
+
+def log_location() -> str:
+    """Where the log really is (it moves when the working directory is not writable)"""
+    if _log_handler is None or _log_handler.disabled:
+        return "no log file could be written"
+    return "details in " + _log_handler.baseFilename
+
+
 def setup_logging(debug: bool = False) -> None:
     """Log to a file only: the terminal belongs to the TUI"""
-    handlers = []
-    try:
-        # delay=True: the file is only created when something is actually logged
-        handlers.append(logging.FileHandler(LOG_FILE, delay=True))
-    except OSError:
-        handlers.append(logging.NullHandler())
+    # The file is only created when something is actually logged; a working
+    # directory that cannot be written to is handled by the handler
+    global _log_handler
+    _log_handler = LogFileHandler(LOG_FILE)
+    handlers = [_log_handler]
     logging.basicConfig(
         level=logging.DEBUG if debug else logging.WARNING,
         format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
@@ -168,6 +178,6 @@ def main(argv=None) -> int:
         return 130
     except Exception as exc:
         logging.getLogger("wtfcalls").exception("Critical error")
-        print(f"Critical error: {type(exc).__name__}: {exc} (details in {LOG_FILE})", file=sys.stderr)
+        print(f"Critical error: {type(exc).__name__}: {exc} ({log_location()})", file=sys.stderr)
         return 1
 

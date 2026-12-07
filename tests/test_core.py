@@ -914,3 +914,130 @@ def test_cli_poll_interval_auto():
     assert parse_arguments(["-p", "0.5"]).poll_interval == 0.5
     with pytest.raises(SystemExit):
         parse_arguments(["-p", "fast"])
+
+
+# --------------------------------------------------------------------- trace
+
+def test_trace_command(monkeypatch):
+    import os
+    from wtfcalls import trace
+    from wtfcalls.trace import TraceError, trace_command
+
+    monkeypatch.setattr(trace.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(trace.shutil, "which", lambda name: "/usr/bin/" + name)
+    command = trace_command(4242)
+    assert command[0] == "/usr/bin/strace" and command[-4:] == ["-p", "4242", "-e", "trace=%network"]
+    assert "-f" in command and "-yy" in command
+    assert "trace=%file" in trace_command(4242, "file")
+    assert "-e" not in trace_command(4242, "all")
+
+    for pid, category, message in ((0, "network", "unknown"), (os.getpid(), "network", "itself"),
+                                   (4242, "nope", "category")):
+        with pytest.raises(TraceError, match=message):
+            trace_command(pid, category)
+    monkeypatch.setattr(trace.shutil, "which", lambda name: None)
+    with pytest.raises(TraceError, match="strace"):
+        trace_command(4242)
+    monkeypatch.setattr(trace.platform, "system", lambda: "Darwin")
+    with pytest.raises(TraceError, match="Linux"):
+        trace_command(4242)
+
+
+def test_trace_line_styling():
+    from wtfcalls.trace import is_permission_error, style_line
+
+    def styled(line):
+        text = style_line(line)
+        assert text.plain == line                       # nothing is lost or added
+        return {line[span.start:span.end]: str(span.style) for span in text.spans}
+
+    ok = styled('[pid 4242] 12:00:01.123456 connect(5<TCP:[10.0.0.2:5123]>, {sa_family=AF_INET}, 16) = 0')
+    assert ok["connect"] == "bold cyan" and ok[" = 0"] == "green"
+    assert ok["[pid 4242] 12:00:01.123456 "] == "dim"
+    failed = styled('12:00:02.000001 openat(AT_FDCWD, "/etc/x[bold]", O_RDONLY) = -1 ENOENT (No such file or directory)')
+    assert failed["openat"] == "bold cyan"
+    assert failed[" = -1 ENOENT (No such file or directory)"] == "red"
+    resumed = styled('[pid 7] 12:00:03.5 <... recvfrom resumed>"data", 96, 0, NULL, NULL) = 4')
+    assert resumed["recvfrom"] == "bold cyan"
+    assert styled('12:00:04.0 +++ exited with 0 +++')["+++ exited with 0 +++"] == "magenta"
+    denied = 'strace: attach: ptrace(PTRACE_SEIZE, 1): Operation not permitted'
+    assert styled(denied)[denied] == "yellow" and is_permission_error(denied)
+    assert is_permission_error('/usr/bin/' + denied) and not is_permission_error('12:00 read(3, "strace: Operation not permitted")')
+    assert styled("something unexpected") == {}
+    # A returned descriptor is annotated; " = " inside an argument is not the result
+    fd = styled('12:00:05.0 socket(AF_INET, SOCK_STREAM, IPPROTO_IP) = 3<TCP:[286808]>')
+    assert fd[" = 3<TCP:[286808]>"] == "green"
+    inner = styled('12:00:06.0 write(1</dev/pts/0>, "a = 1 b", 7) = -1 EIO (Input/output error)')
+    assert inner[" = -1 EIO (Input/output error)"] == "red" and len(inner) == 3
+
+
+# ------------------------------------------------------------------- logfile
+
+def test_log_file_handler_falls_back(tmp_path, monkeypatch):
+    import logging
+    import os
+    from wtfcalls.logfile import LogFileHandler
+
+    if os.geteuid() == 0:
+        pytest.skip("root can write everywhere")
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    locked.chmod(0o555)
+    state = tmp_path / "state"
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+
+    def log_through(handler, message):
+        log = logging.Logger("test")
+        log.addHandler(handler)
+        log.warning(message)                          # must never raise
+        handler.close()
+
+    try:
+        # Writable directory: the file appears there, and only when something is logged
+        normal = LogFileHandler(str(tmp_path / "a.log"))
+        assert not (tmp_path / "a.log").exists()
+        log_through(normal, "first")
+        assert "first" in (tmp_path / "a.log").read_text()
+
+        # Not writable: the state directory takes over
+        moved = LogFileHandler(str(locked / "b.log"))
+        log_through(moved, "second")
+        assert "second" in (state / "wtfcalls" / "b.log").read_text()
+        assert moved.baseFilename == str(state / "wtfcalls" / "b.log") and not moved.disabled
+
+        # Nowhere to write: quiet instead of an exception
+        monkeypatch.setenv("XDG_STATE_HOME", str(locked / "nope"))
+        silent = LogFileHandler(str(locked / "c.log"))
+        log_through(silent, "third")
+        log_through(silent, "fourth")
+        assert silent.disabled
+    finally:
+        locked.chmod(0o755)
+
+
+def test_alert_logging_survives_unwritable_directory(tmp_path, monkeypatch):
+    """A poll must not fail because the alert log cannot be written (root on a network share)"""
+    import logging
+    import os
+    from wtfcalls import security
+
+    if os.geteuid() == 0:
+        pytest.skip("root can write everywhere")
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.chdir(locked)
+    alert_log = logging.getLogger("wtfcalls.security")
+    saved = alert_log.handlers[:]
+    alert_log.handlers.clear()                         # as in a freshly started program
+    locked.chmod(0o555)
+    try:
+        tracker = ConnectionTracker({}, collector=FakeCollector([C]), traffic_monitor=FakeTraffic(),
+                                    security_monitor=SecurityMonitor(quiet=True))
+        assert len(tracker.poll(now=1000)) == 1        # the suspicious nc connection
+        assert "nc" in (tmp_path / "state" / "wtfcalls" / "wtfcalls_security.log").read_text()
+    finally:
+        locked.chmod(0o755)
+        for handler in alert_log.handlers:
+            handler.close()
+        alert_log.handlers[:] = saved

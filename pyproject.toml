@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "wtfcalls"
-version = "0.3.0"
+version = "0.4.0"
 authors = [
     {name = "Robert Tulke", email = "rt@debian.sh"},
 ]
@@ -38,11 +38,10 @@ dev = ["pytest"]
 Homepage = "https://github.com/rtulke/wtfcalls"
 
 [project.scripts]
-wtfcalls = "wtfcalls:main"
+wtfcalls = "wtfcalls.cli:main"
 
 [tool.setuptools]
-# Flat layout: the modules live in the repository root
-py-modules = ["wtfcalls", "wtfcalls_tui", "tracker", "filters", "process_control", "connection", "collector", "dns_resolver", "logger", "traffic", "security", "utils"]
+packages = ["wtfcalls"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

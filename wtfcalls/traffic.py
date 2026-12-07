@@ -19,7 +19,7 @@ import subprocess
 import time
 from typing import Dict, Optional, Tuple
 
-from connection import normalize_ip
+from .connection import normalize_ip
 
 logger = logging.getLogger("wtfcalls.traffic")
 

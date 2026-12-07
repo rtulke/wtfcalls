@@ -13,7 +13,7 @@ from typing import Dict, List, Optional, Set, Tuple
 
 import psutil
 
-from connection import Connection, EnhancedConnection, normalize_ip
+from .connection import Connection, EnhancedConnection, normalize_ip
 
 logger = logging.getLogger("wtfcalls.collector")
 

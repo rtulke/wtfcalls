@@ -1,4 +1,4 @@
-from connection import EnhancedConnection
+from wtfcalls.connection import EnhancedConnection
 
 
 def make_conn(pid=100, name="curl", lip="192.168.1.10", lp=50000,

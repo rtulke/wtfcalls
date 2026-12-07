@@ -3,15 +3,15 @@ import json
 
 import pytest
 
-from collector import parse_lsof_output
-from connection import Connection, normalize_ip
-from dns_resolver import DNSResolver
-from filters import ConnectionFilter, FilterError, matches_search, parse_int_ranges
+from wtfcalls.collector import parse_lsof_output
+from wtfcalls.connection import Connection, normalize_ip
+from wtfcalls.dns_resolver import DNSResolver
+from wtfcalls.filters import ConnectionFilter, FilterError, matches_search, parse_int_ranges
 from helpers import FakeCollector, FakeTraffic, make_conn
-from security import SecurityConfigError, SecurityMonitor, ThreatIntelligence, compile_condition
-from tracker import ConnectionTracker
-from traffic import TrafficMonitor, parse_nettop_output, parse_ss_output
-from utils import ExportError, export_alerts, export_connections
+from wtfcalls.security import SecurityConfigError, SecurityMonitor, ThreatIntelligence, compile_condition
+from wtfcalls.tracker import ConnectionTracker
+from wtfcalls.traffic import TrafficMonitor, parse_nettop_output, parse_ss_output
+from wtfcalls.utils import ExportError, export_alerts, export_connections
 
 
 # ---------------------------------------------------------------- connection
@@ -437,7 +437,7 @@ def test_exports(tmp_path):
 
 
 def test_cli_validation_and_export(tmp_path, monkeypatch, capsys):
-    import wtfcalls
+    from wtfcalls import cli as wtfcalls
     for argv in (["-ft", "abc"], ["-e", "csv"], ["-o", "x"], ["-c", "missing.yaml"],
                  ["-4", "-6"], ["-p", "0"], ["-d", "-1"], ["-fa", "bogus"]):
         with pytest.raises(SystemExit) as exc:
@@ -479,7 +479,7 @@ def test_noisy_rule_is_opt_in(tmp_path):
 
 
 def test_traffic_rate(monkeypatch):
-    import traffic as traffic_module
+    import wtfcalls.traffic as traffic_module
     monitor = TrafficMonitor()
     monitor.available = True
     clock = [100.0]
@@ -499,7 +499,7 @@ def test_process_control_guards():
     import subprocess
     import sys
     import time
-    from process_control import ProcessControlError, resolve_target, signal_target
+    from wtfcalls.process_control import ProcessControlError, resolve_target, signal_target
 
     for pid in (0, -1, None, 1, os.getpid()):
         with pytest.raises(ProcessControlError):
@@ -595,7 +595,7 @@ def test_alert_lifecycle_and_context(tmp_path):
 
 def test_describe_process():
     import os
-    from process_control import describe_process
+    from wtfcalls.process_control import describe_process
     info = describe_process(os.getpid())
     assert info['user'] and info['exe'] and "pytest" in info['cmdline']
     assert info['parent_pid'] == os.getppid() and info['started'] > 0
@@ -608,7 +608,7 @@ def test_collector_sees_real_sockets_and_their_direction():
     """Real sockets of this test process: listener, inbound and outbound side"""
     import os
     import socket
-    from collector import EnhancedConnectionCollector
+    from wtfcalls.collector import EnhancedConnectionCollector
 
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     server.bind(("127.0.0.1", 0))
@@ -669,7 +669,7 @@ def test_list_open_files(tmp_path):
     import os
     import subprocess
     import sys
-    from process_control import ProcessControlError, list_open_files, resolve_target
+    from wtfcalls.process_control import ProcessControlError, list_open_files, resolve_target
 
     child = subprocess.Popen(
         [sys.executable, "-c",
@@ -696,8 +696,8 @@ def test_list_open_files(tmp_path):
 
 def test_close_connection_guards_and_command(monkeypatch):
     import subprocess
-    import process_control
-    from process_control import ProcessControlError, close_connection
+    from wtfcalls import process_control
+    from wtfcalls.process_control import ProcessControlError, close_connection
 
     conn = make_conn(lip="2001:db8::1", lp=50000, rip="2001:db8::2", rp=443)
     calls = []
@@ -748,7 +748,7 @@ def test_close_connection_guards_and_command(monkeypatch):
 def test_close_connection_for_real():
     """As root: the kernel really aborts exactly the selected connection"""
     import socket
-    from process_control import ProcessControlError, close_connection
+    from wtfcalls.process_control import ProcessControlError, close_connection
 
     server = socket.socket()
     server.bind(("127.0.0.1", 0))

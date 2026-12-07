@@ -7,7 +7,7 @@ import logging
 import platform
 from logging.handlers import SysLogHandler
 
-from dns_resolver import DNSResolver
+from .dns_resolver import DNSResolver
 
 
 class ConnectionLogger:

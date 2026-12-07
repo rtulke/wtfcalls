@@ -26,12 +26,12 @@ except ImportError:
                   dict(os.environ, WTFCALLS_REEXEC="1"))
     sys.exit("The demo needs the packages from requirements.txt (pip install -r requirements.txt)")
 
-from connection import EnhancedConnection
-from filters import ConnectionFilter
-from security import SecurityMonitor
-from tracker import ConnectionTracker
-from traffic import TrafficMonitor
-from wtfcalls_tui import WTFCallsApp
+from wtfcalls.connection import EnhancedConnection
+from wtfcalls.filters import ConnectionFilter
+from wtfcalls.security import SecurityMonitor
+from wtfcalls.tracker import ConnectionTracker
+from wtfcalls.traffic import TrafficMonitor
+from wtfcalls.tui import WTFCallsApp
 
 LOCAL4 = "192.168.1.20"
 LOCAL6 = "2001:db8:10::20"

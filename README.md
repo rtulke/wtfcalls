@@ -26,8 +26,7 @@ pipx install .        # or: pip install . inside a virtual environment
 wtfcalls
 ```
 
-Use `pipx` or a virtual environment rather than a system-wide `pip install`: the modules are
-installed as top-level modules (`utils`, `filters`, ...) and could clash with other packages.
+`python -m wtfcalls` works as well once the package is installed.
 
 The sections below run `wtfcalls.py` straight from the checkout instead.
 
@@ -149,22 +148,23 @@ Filters also apply to the export modes (`-e`/`-o`, `-a`). Invalid filter values 
 ## Project Structure
 
 ```
-wtfcalls/
-├── wtfcalls.py                   # Main executable: arguments, export modes, TUI start
-├── wtfcalls_tui.py               # TUI interface (Textual)
-├── tracker.py                    # Connection state: new / active / closed
-├── filters.py                    # Command-line filters and search matching
-├── process_control.py            # Safe signalling of a connection's process
-├── connection.py                 # Connection class definitions
-├── collector.py                  # Connection collection methods
-├── dns_resolver.py               # DNS resolution handling
-├── traffic.py                    # Traffic monitoring
-├── security.py                   # Security monitoring
-├── utils.py                      # Export functions
-├── logger.py                     # Syslog logging (currently unused)
-├── default_security.yaml         # Example security rules
-├── demo/                         # Synthetic demo (demo_app.py) and VHS tape for the README recording
-└── tests/                        # pytest suite
+wtfcalls.py                   # Runs the program from a checkout (uses ./.venv automatically)
+wtfcalls/                     # The package
+├── cli.py                    # Arguments, export modes, TUI start
+├── tui.py                    # TUI interface (Textual)
+├── tracker.py                # Connection state: new / active / closed, listening sockets
+├── filters.py                # Command-line filters and search matching
+├── connection.py             # Connection class definitions
+├── collector.py              # Connection collection (psutil, lsof fallback)
+├── traffic.py                # Per-connection traffic counters
+├── security.py               # Security rules and alerts
+├── process_control.py        # Process context, open files, kill, closing a connection
+├── dns_resolver.py           # DNS resolution handling
+├── utils.py                  # Export functions
+└── logger.py                 # Syslog logging (currently unused)
+default_security.yaml         # Example security rules
+demo/                         # Synthetic demo (demo_app.py) and VHS tape for the recording
+tests/                        # pytest suite
 ```
 
 ## Tests

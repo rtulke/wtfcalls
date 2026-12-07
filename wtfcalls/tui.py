@@ -20,12 +20,12 @@ from textual.screen import ModalScreen
 from textual.widgets import DataTable, Footer, Header, Input, Label, OptionList, Static
 from textual.widgets.option_list import Option
 
-from dns_resolver import DNSResolver
-from filters import ConnectionFilter, security_label
-from process_control import (ProcessControlError, ProcessTarget, close_connection,
+from .dns_resolver import DNSResolver
+from .filters import ConnectionFilter, security_label
+from .process_control import (ProcessControlError, ProcessTarget, close_connection,
                              describe_process, list_open_files, resolve_target, signal_target)
-from tracker import STATUS_CLOSED, STATUS_NEW, ConnectionTracker
-from utils import ExportError, export_connections
+from .tracker import STATUS_CLOSED, STATUS_NEW, ConnectionTracker
+from .utils import ExportError, export_connections
 
 logger = logging.getLogger("wtfcalls.tui")
 

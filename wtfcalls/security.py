@@ -379,7 +379,7 @@ class SecurityMonitor:
         self._next_id = 1
         self.quiet = quiet  # Control console logging
         if process_inspector is None:
-            from process_control import describe_process
+            from .process_control import describe_process
             process_inspector = describe_process
         self.process_inspector = process_inspector
 
@@ -537,5 +537,5 @@ class SecurityMonitor:
                 
     def export_alerts(self, filename: str, format: str = 'json') -> int:
         """Export alerts to file; returns the number of alerts written"""
-        from utils import export_alerts
+        from .utils import export_alerts
         return export_alerts(self.alert_history, filename, format)

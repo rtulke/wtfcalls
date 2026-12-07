@@ -12,10 +12,10 @@ import threading
 import time
 from typing import Callable, Dict, List, NamedTuple, Optional, Tuple
 
-from collector import EnhancedConnectionCollector
-from filters import ConnectionFilter, matches_search
-from security import SecurityMonitor
-from traffic import TrafficMonitor
+from .collector import EnhancedConnectionCollector
+from .filters import ConnectionFilter, matches_search
+from .security import SecurityMonitor
+from .traffic import TrafficMonitor
 
 STATUS_NEW = "NEW"
 STATUS_ACTIVE = "ACTIVE"

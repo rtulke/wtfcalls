@@ -661,3 +661,90 @@ def test_open_files_screen(tmp_path):
         finally:
             first.close()
     run(scenario())
+
+
+def test_grouped_view():
+    async def scenario():
+        specs = [dict(pid=4194314, name="firefox", lp=50001, rip="93.184.216.34", rp=443),
+                 dict(pid=4194314, name="firefox", lp=50002, rip="93.184.216.34", rp=443),
+                 dict(pid=4194314, name="firefox", lp=50003, rip="10.0.0.9", rp=8000),
+                 dict(pid=20, name="ssh", lp=50010, rip="10.0.0.7", rp=22),
+                 dict(pid=30, name="nc", lp=50020, rip="203.0.113.9", rp=4444),
+                 dict(pid=5, name="sshd", lp=22, rip="10.0.0.3", rp=61000, direction="in")]
+        app, collector, traffic = make_app(specs)
+        traffic.counters[("192.168.1.10", 50001, "93.184.216.34", 443)] = (100, 1000)
+        traffic.counters[("192.168.1.10", 50002, "93.184.216.34", 443)] = (200, 2000)
+        traffic.counters[("192.168.1.10", 50010, "10.0.0.7", 22)] = (5000, 50)
+        async with app.run_test(size=(160, 30)) as pilot:
+            await settle(pilot)
+            await pilot.press("g")
+            await pilot.pause()
+            assert "Grouped: 4 processes" in app.status_display.text
+            assert column(app, "program") == ["▸ firefox", "▸ nc", "▸ ssh", "▸ sshd"]
+            firefox = table_rows(app)[0]
+            assert firefox[0] == "4194314" and firefox[2] == "3 connections"
+            assert firefox[4] == "2 hosts" and firefox[5] == "*"
+            assert (firefox[8], firefox[9]) == ("2.9K", "300B")          # sums of measured sockets
+            assert column(app, "remote")[2] == "10.0.0.7" and column(app, "rport")[2] == "22"
+            assert column(app, "security") == ["Normal", "! Suspicious", "Normal", "Normal"]
+            assert column(app, "dir") == ["→", "→", "→", "←"]
+            assert column(app, "in")[1] == "-"                             # nc: nothing measured
+
+            # Enter expands and collapses a process
+            await pilot.press("enter")
+            await pilot.pause()
+            assert column(app, "program") == ["▾ firefox", "  firefox", "  firefox", "  firefox",
+                                              "▸ nc", "▸ ssh", "▸ sshd"]
+            assert column(app, "lport")[1:4] == ["50003", "50001", "50002"]
+
+            # Enter on a member still opens its details
+            from wtfcalls_tui import DetailModal, KillModal
+            await pilot.press("down", "enter")
+            await pilot.pause()
+            assert isinstance(app.screen, DetailModal)
+            await pilot.press("escape")
+            await pilot.pause()
+
+            # Sorting by traffic orders the processes by their totals
+            await pilot.press("s", "s", "s")                              # -> out
+            await pilot.pause()
+            assert [p for p in column(app, "program") if p[0] in "▸▾"] == \
+                ["▸ ssh", "▾ firefox", "▸ nc", "▸ sshd"]
+            await pilot.press("s", "s")                                   # back to status order
+            await pilot.pause()
+
+            # New connection inside a collapsed process shows on the summary row
+            await pilot.press("home", "enter")                            # collapse firefox
+            await pilot.pause()
+            collector.specs = specs + [dict(pid=4194314, name="firefox", lp=50004, rip="10.0.0.9", rp=8000)]
+            await settle(pilot, 1)
+            assert column(app, "program")[0] == "▸ firefox"
+            assert table_rows(app)[0][2] == "4 connections" and column(app, "status")[0] == "NEW"
+
+            # A process that disappears completely leaves as CLOSED, then goes
+            collector.specs = [s for s in collector.specs if s["name"] != "nc"]
+            await settle(pilot, 1)
+            assert ("▸ nc", "CLOSED") in list(zip(column(app, "program"), column(app, "status")))
+
+            # Export still writes every connection, not the summary rows
+            await pilot.press("e")
+            await pilot.pause()
+            assert "Exported 7 connections" in app.status_display.text
+
+            # k on a summary row targets the process (here: a PID that does not exist)
+            await pilot.press("k")
+            await pilot.pause()
+            assert not isinstance(app.screen, KillModal)
+            assert "Process 4194314 no longer exists" in app.status_display.text
+
+            # Search applies before grouping
+            app.current_search_filter = "8000"
+            app.update_display()
+            await pilot.pause()
+            assert column(app, "program") == ["▸ firefox"] and table_rows(app)[0][2] == "2 connections"
+
+            await pilot.press("g")
+            await pilot.pause()
+            assert "Grouped" not in app.status_display.text
+            assert column(app, "program") == ["firefox", "firefox"]
+    run(scenario())

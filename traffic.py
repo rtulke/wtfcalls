@@ -106,7 +106,8 @@ def parse_nettop_output(output: str) -> Dict[SocketKey, Counters]:
             continue
 
         proto, _, endpoints = cols[0].partition(' ')
-        if not proto.startswith('tcp') and not proto.startswith('udp'):
+        # quic4/quic6 are UDP flows that nettop labels by their protocol
+        if not proto.startswith(('tcp', 'udp', 'quic')):
             continue
         local, _, remote = endpoints.strip().partition('<->')
 

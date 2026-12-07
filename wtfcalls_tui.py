@@ -135,6 +135,15 @@ def format_duration(seconds: float) -> str:
     return f"{secs}s"
 
 
+def group_by_process(rows) -> list:
+    """Group tracker rows by owning process, keeping the order of first
+    appearance: [((pid, name), [Row, ...]), ...]"""
+    groups = {}
+    for row in rows:
+        groups.setdefault((row.conn.pid, row.conn.process_name), []).append(row)
+    return list(groups.items())
+
+
 def address_widths(total_width: int) -> Tuple[int, int]:
     """Widths of the local and remote address columns for a terminal width"""
     fixed = sum(w for _, _, w in COLUMNS if w is not None)
@@ -1054,6 +1063,7 @@ class WTFCallsApp(App):
         Binding("a", "show_alerts", "Alerts"),
         Binding("l", "show_listening", "Listening"),
         Binding("o", "show_open_files", "Files"),
+        Binding("g", "toggle_group", "Group"),
     ]
 
     def __init__(self, config: dict, tracker: Optional[ConnectionTracker] = None,
@@ -1082,6 +1092,10 @@ class WTFCallsApp(App):
         self._flash_timer = None
         self._counts = (0, 0, 0, 0)
         self._rows = {}          # table row key -> tracker Row currently shown
+        self._visible = []       # all rows that pass filters and search (also when collapsed)
+        self.grouped = False     # one summary row per process
+        self.expanded = set()    # (pid, name) of processes expanded in the grouped view
+        self._group_count = 0
         self.sort_mode = 0       # index into SORT_MODES
         self.show_rates = False  # In/Out columns: totals or bytes/second
 
@@ -1164,11 +1178,95 @@ class WTFCallsApp(App):
         view = self.tracker.view(now, self.conn_filter, self.current_search_filter,
                                  self.dns_resolver.resolve, self._sort_key())
 
-        self._rows = {repr(row.key): row for row in view.rows}
-        self.connection_table.update_rows(
-            [(repr(row.key), self.format_connection_row(row.conn, row.status)) for row in view.rows])
+        self._visible = view.rows
+        if self.grouped:
+            table_rows = self._grouped_rows(view.rows)
+        else:
+            self._rows = {repr(row.key): row for row in view.rows}
+            table_rows = [(repr(row.key), self.format_connection_row(row.conn, row.status))
+                          for row in view.rows]
+        self.connection_table.update_rows(table_rows)
         self._counts = (view.active, view.new, view.closed, view.suspicious)
         self._render_status()
+
+    def _grouped_rows(self, rows) -> list:
+        """Table rows for the per-process view: one summary row per process,
+        followed by its connections when the process is expanded"""
+        groups = group_by_process(rows)
+        traffic = SORT_MODES[self.sort_mode][1]
+        if traffic in ("traffic_in", "traffic_out"):
+            # Order processes by their total, like the connections are
+            attr = {("traffic_in", False): "bytes_received", ("traffic_in", True): "rate_received",
+                    ("traffic_out", False): "bytes_sent", ("traffic_out", True): "rate_sent"}[
+                        (traffic, self.show_rates)]
+            groups.sort(key=lambda g: -sum(getattr(r.conn, attr, 0) or 0 for r in g[1]
+                                           if getattr(r.conn, 'traffic_measured', False)))
+
+        self._rows = {}
+        self._group_count = len(groups)
+        table_rows = []
+        for group_key, members in groups:
+            key = "group:" + repr(group_key)
+            expanded = group_key in self.expanded
+            # k and o on a summary row act on the process, via any of its connections
+            self._rows[key] = members[0]
+            table_rows.append((key, self.format_group_row(group_key, members, expanded)))
+            if expanded:
+                for row in members:
+                    self._rows[repr(row.key)] = row
+                    table_rows.append((repr(row.key),
+                                       self.format_connection_row(row.conn, row.status, indent=True)))
+        # Forget expansion state of processes that are gone
+        self.expanded &= {group_key for group_key, _ in groups}
+        return table_rows
+
+    def format_group_row(self, group_key, members, expanded: bool) -> Tuple[Text, ...]:
+        """Summary row of one process in the grouped view"""
+        local_width, remote_width = self.connection_table._widths or (LOCAL_MAX_WIDTH, REMOTE_MAX_WIDTH)
+        pid, name = group_key
+        statuses = {row.status for row in members}
+        if STATUS_NEW in statuses:
+            status, status_style = STATUS_NEW, "bold green"
+        elif statuses == {STATUS_CLOSED}:
+            status, status_style = STATUS_CLOSED, "dim"
+        else:
+            status, status_style = "ACTIVE", ""
+        base = "dim" if status == STATUS_CLOSED else ""
+
+        order = ('normal', 'trusted', 'suspicious', 'malicious')
+        worst = max((security_label(row.conn) for row in members), key=order.index)
+        label, security_style = SECURITY_TEXT[worst]
+
+        measured = [row for row in members if getattr(row.conn, 'traffic_measured', False)]
+        if measured:
+            live = [row for row in measured if row.status != STATUS_CLOSED]
+            if self.show_rates:
+                traffic_in = format_bytes(sum(row.conn.rate_received for row in live))
+                traffic_out = format_bytes(sum(row.conn.rate_sent for row in live))
+            else:
+                traffic_in = format_bytes(sum(row.conn.bytes_received for row in measured))
+                traffic_out = format_bytes(sum(row.conn.bytes_sent for row in measured))
+        else:
+            traffic_in = traffic_out = "-"
+
+        hosts = sorted({self.dns_resolver.resolve(row.conn.rip) for row in members})
+        ports = sorted({row.conn.rp for row in members})
+        directions = {row.conn.direction for row in members}
+        count = len(members)
+
+        return (
+            Text(str(pid) if pid else "-", style=base),
+            Text(fit(("▾ " if expanded else "▸ ") + (name or ""), 18), style=(base + " bold").strip()),
+            Text(fit(f"{count} connection{'s' if count != 1 else ''}", local_width), style=base),
+            Text("", style=base),
+            Text(fit(hosts[0] if len(hosts) == 1 else f"{len(hosts)} hosts", remote_width), style=base),
+            Text(str(ports[0]) if len(ports) == 1 else "*", style=base),
+            Text("↔" if len(directions) > 1 else ("→" if "out" in directions else "←"), style=base),
+            Text(label, style=security_style),
+            Text(traffic_in, style=base),
+            Text(traffic_out, style=base),
+            Text(status, style=status_style),
+        )
 
     def _alert_history(self) -> list:
         monitor = self.tracker.security_monitor
@@ -1201,6 +1299,8 @@ class WTFCallsApp(App):
             parts.append("Traffic: n/a")
         if self.frozen and self.frozen_timestamp:
             parts.append("FROZEN at " + time.strftime("%H:%M:%S", time.localtime(self.frozen_timestamp)))
+        if self.grouped:
+            parts.append(f"Grouped: {self._group_count} processes")
         if self.sort_mode:
             parts.append(f"Sort: {SORT_MODES[self.sort_mode][0]}")
         if self.current_search_filter:
@@ -1224,7 +1324,7 @@ class WTFCallsApp(App):
         self._flash_timer = None
         self._render_status()
 
-    def format_connection_row(self, conn, status: str) -> Tuple[Text, ...]:
+    def format_connection_row(self, conn, status: str, indent: bool = False) -> Tuple[Text, ...]:
         """Format a connection as table cells (one Text per column)"""
         local_width, remote_width = self.connection_table._widths or (LOCAL_MAX_WIDTH, REMOTE_MAX_WIDTH)
         closed = status == STATUS_CLOSED
@@ -1249,7 +1349,7 @@ class WTFCallsApp(App):
 
         return (
             Text(str(conn.pid) if conn.pid else "-", style=base),
-            Text(fit(conn.process_name or "", 18), style=base),
+            Text(fit(("  " if indent else "") + (conn.process_name or ""), 18), style=base),
             Text(fit(conn.lip, local_width), style=base),
             Text(str(conn.lp), style=base),
             Text(fit(remote, remote_width), style=base),
@@ -1325,7 +1425,7 @@ class WTFCallsApp(App):
     def action_export(self) -> None:
         """Write the connections currently shown (after filters and search) to a JSON file"""
         filename = os.path.abspath(time.strftime("wtfcalls-export-%Y%m%d-%H%M%S.json"))
-        connections = {key: row.conn for key, row in self._rows.items()}
+        connections = {row.key: row.conn for row in self._visible}
         try:
             count = export_connections(connections, filename, "json")
         except ExportError as exc:
@@ -1336,9 +1436,15 @@ class WTFCallsApp(App):
     def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
         """Enter or click on a row: show its details"""
         event.stop()
-        row = self._rows.get(event.row_key.value)
+        key = event.row_key.value
+        row = self._rows.get(key)
         if row is None or len(self.screen_stack) > 1:
             return  # unknown row, or a dialog is already open
+        if key.startswith("group:"):
+            # Summary row: expand or collapse the process
+            self.expanded ^= {(row.conn.pid, row.conn.process_name)}
+            self.update_display()
+            return
         # Process context only for real, still existing processes
         info = describe_process(row.conn.pid) if self.allow_kill and row.status != STATUS_CLOSED else {}
         self.push_screen(DetailModal(row.conn, row.status,
@@ -1383,7 +1489,7 @@ class WTFCallsApp(App):
             return
         conn, target = selected
 
-        count = sum(1 for other in self._rows.values() if other.conn.pid == conn.pid)
+        count = sum(1 for other in self._visible if other.conn.pid == conn.pid)
 
         def on_choice(choice: Optional[str]) -> None:
             if choice not in ("term", "kill"):
@@ -1410,3 +1516,8 @@ class WTFCallsApp(App):
         if len(self.screen_stack) > 1:
             return
         self.push_screen(ListeningScreen(self.tracker.listening_sockets))
+
+    def action_toggle_group(self) -> None:
+        """Switch between one row per connection and one row per process"""
+        self.grouped = not self.grouped
+        self.update_display()

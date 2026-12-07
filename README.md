@@ -11,6 +11,7 @@
 - **TUI Interface**: Textual user interface with search, sorting, a detail view per connection and freeze
 - **Security Analysis**: Detect potentially suspicious connections based on configurable rules, and see which rule fired
 - **Traffic Monitoring**: Real per-connection byte counters, as totals or bytes per second
+- **Traffic Charts**: In/out over time for everything or a single process, from the last minute up to four weeks
 - **Process Control**: Terminate the process behind a connection (with confirmation)
 - **Export Capabilities**: Export connection data and security alerts in CSV, JSON, or YAML format
 - **Compatibility**: Linux (tested) and macOS (traffic counters and the non-root fallback are untested there)
@@ -87,7 +88,11 @@ work without activating it first. Run it as root to see the connections of all u
 | `/` | Search (terms are combined with AND; `Tab` completes, `Enter` applies, empty input clears) |
 | `Ctrl+L` | Clear search |
 | `Enter` | Details of the selected connection, including the rules that flagged it |
-| `s` | Cycle sort order: status, process, in, out, remote port |
+| `s` | Sort dialog: choose any column with `↑`/`↓`, `Space` selects it, `←`/`→` switches ascending/descending, `Enter` applies |
+| `c` | Traffic chart of all connections (see below) |
+| `p` | Traffic chart of the selected connection's process |
+| `+` / `-` | Refresh more often / less often at a fixed interval (0.1s to 60s) |
+| `A` | Automatic refresh interval on / off (automatic is the default; `-p SEC` starts with a fixed one) |
 | `t` | Switch the traffic columns between totals and bytes per second |
 | `e` | Export the connections currently shown to `wtfcalls-export-<time>.json` |
 | `a` | Alert history: every flagged connection with time, rules, process (user, executable, command line, parent), traffic and whether it is still open; `Enter` shows one in full |
@@ -106,6 +111,30 @@ work without activating it first. Run it as root to see the connections of all u
 Search terms: process name fragment, PID or port number, IP or hostname fragment,
 `new` / `active` / `closed`, `normal` / `trusted` / `suspicious` / `malicious`, `inbound` / `outbound`,
 or with a prefix: `pid:` `port:` `ip:` `ipv4:` `ipv6:` `host:` `name:`.
+
+### Automatic refresh interval
+
+By default the interval is chosen after every poll: polling may take
+about 10% of the time, so the interval is at least ten times the duration of a poll and never
+below 0.25s. That fastest interval is used while connections open or close and while a traffic
+chart is shown; when nothing changes it grows step by step to 2s. The status bar shows the
+current value (`Refresh: auto 0.5s`). For a fixed interval start with `-p SEC` (for example
+`-p 1`) or press `+` / `-`; `A` switches the automatic mode on and off.
+
+### Traffic charts
+
+`c` shows incoming traffic above and outgoing traffic below a common zero line, `p` the same for
+the process of the selected row (in the grouped view: the selected process).
+
+| Key | Action |
+| --- | --- |
+| `←` / `→` | Shorter / longer time range: 1m, 5m, 15m, 1h, 6h, 1d, 7d, 4w (`1`-`8` select one directly) |
+| `m` | Switch between In + Out, In only, Out only (`b`, `i`, `o` select one directly) |
+| `Esc` | Close |
+
+The chart moves with every refresh; the automatic interval stays at its fastest while a chart
+is open. The history is kept in memory only: it starts when wtfcalls starts and `R` clears it.
+Only sockets with real byte counters are included (see below).
 
 ### Traffic columns
 
@@ -127,7 +156,7 @@ options:
   -d, --delay-closed SEC                  Seconds to keep closed connections displayed (default: 10)
   -n, --delay-new SEC                     Seconds to highlight new connections (default: 10)
   -i, --show-ip                           Disable DNS resolution (show raw IPs only) (default: False)
-  -p, --poll-interval SEC                 Seconds between connection polls (default: 1.0)
+  -p, --poll-interval SEC                 Seconds between connection polls, or 'auto' to adapt to load and activity (default: auto)
   -c, --config CONFIG                     Path to security configuration file (JSON or YAML) (default: None)
   -e, --export-format {csv,json,yaml}     Export format for connection data (requires -o) (default: None)
   -o, --export-file EXPORT_FILE           Export the current connections to this file and exit (requires -e) (default: None)
@@ -157,6 +186,9 @@ wtfcalls/                     # The package
 ├── connection.py             # Connection class definitions
 ├── collector.py              # Connection collection (psutil, lsof fallback)
 ├── traffic.py                # Per-connection traffic counters
+├── pacing.py                 # Automatic refresh interval
+├── history.py                # Traffic over time (total and per process)
+├── chart.py                  # Draws the traffic charts
 ├── security.py               # Security rules and alerts
 ├── process_control.py        # Process context, open files, kill, closing a connection
 ├── dns_resolver.py           # DNS resolution handling

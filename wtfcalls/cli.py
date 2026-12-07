@@ -32,6 +32,13 @@ def setup_logging(debug: bool = False) -> None:
     logging.getLogger("wtfcalls").setLevel(logging.DEBUG if debug else logging.INFO)
 
 
+def _poll_interval(value: str):
+    """Seconds, or 'auto' to let the interval adapt itself"""
+    if value.strip().lower() == 'auto':
+        return 'auto'
+    return _positive_float(value)
+
+
 def _positive_float(value: str) -> float:
     try:
         number = float(value)
@@ -66,7 +73,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument('-d', '--delay-closed', type=_non_negative_int, default=10, metavar='SEC', help='Seconds to keep closed connections displayed')
     parser.add_argument('-n', '--delay-new', type=_non_negative_int, default=10, metavar='SEC', help='Seconds to highlight new connections')
     parser.add_argument('-i', '--show-ip', action='store_true', help='Disable DNS resolution (show raw IPs only)')
-    parser.add_argument('-p', '--poll-interval', type=_positive_float, default=1.0, metavar='SEC', help='Seconds between connection polls')
+    parser.add_argument('-p', '--poll-interval', type=_poll_interval, default='auto', metavar='SEC', help="Seconds between connection polls, or 'auto' to adapt to load and activity")
 
     # Enhanced options
     parser.add_argument('-c', '--config', type=str, help='Path to security configuration file (JSON or YAML)')

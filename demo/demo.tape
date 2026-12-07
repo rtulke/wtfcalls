@@ -61,7 +61,13 @@ Sleep 1s
 # Traffic per second, sorted by incoming rate
 Type "t"
 Sleep 2s
-Type "ss"
+Type "s"
+Sleep 1s
+Down 9
+Sleep 1s
+Space
+Sleep 1s
+Enter
 Sleep 4s
 
 # Freeze and resume
@@ -72,7 +78,10 @@ Sleep 2s
 
 # Back to totals and default order, then quit
 Type "t"
-Type "sss"
+Type "s"
+Up 9
+Space
+Enter
 Sleep 2s
 Type "q"
 Sleep 1s

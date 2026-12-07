@@ -7,6 +7,7 @@ All data handling lives in tracker.py / filters.py; this module only renders
 the tracker's view and handles keys. Importing it requires `textual`.
 """
 import asyncio
+import ipaddress
 import logging
 import os
 import time
@@ -20,11 +21,14 @@ from textual.screen import ModalScreen
 from textual.widgets import DataTable, Footer, Header, Input, Label, OptionList, Static
 from textual.widgets.option_list import Option
 
+from .chart import (GUTTER, IN_STYLE, MODE_LABELS, MODES, OUT_STYLE, RANGES, render_chart,
+                    summarize)
 from .dns_resolver import DNSResolver
 from .filters import ConnectionFilter, security_label
+from .pacing import AutoInterval
 from .process_control import (ProcessControlError, ProcessTarget, close_connection,
                              describe_process, list_open_files, resolve_target, signal_target)
-from .tracker import STATUS_CLOSED, STATUS_NEW, ConnectionTracker
+from .tracker import STATUS_ACTIVE, STATUS_CLOSED, STATUS_NEW, ConnectionTracker
 from .utils import ExportError, export_connections
 
 logger = logging.getLogger("wtfcalls.tui")
@@ -93,13 +97,27 @@ SEARCH_PATTERNS = (
     ("inbound", "Incoming connections"),
 )
 # Sort modes cycled with "s": (name shown in the status bar, key function or None)
-SORT_MODES = (
-    ("status", None),
-    ("process", lambda row: ((row.conn.process_name or "").lower(), row.conn.pid)),
-    ("in", "traffic_in"),     # resolved in WTFCallsApp._sort_key (total or rate)
-    ("out", "traffic_out"),
-    ("remote port", lambda row: (row.conn.rp, row.conn.rip)),
+# (column key, label, descending by default); the keys are resolved in WTFCallsApp._sort_order
+SORT_COLUMNS = (
+    ("status", "Status", False),
+    ("pid", "PID", False),
+    ("program", "Program", False),
+    ("local", "Local IP", False),
+    ("lport", "LPort", False),
+    ("remote", "Remote Host", False),
+    ("rport", "RPort", False),
+    ("dir", "Dir", False),
+    ("security", "Security", True),
+    ("in", "In", True),
+    ("out", "Out", True),
 )
+SORT_LABELS = {key: label for key, label, _ in SORT_COLUMNS}
+DEFAULT_SORT = ("status", False)
+STATUS_RANK = {STATUS_NEW: 0, STATUS_ACTIVE: 1, STATUS_CLOSED: 2}
+SECURITY_RANK = {'normal': 0, 'trusted': 1, 'suspicious': 2, 'malicious': 3}
+
+# Refresh intervals in seconds that + and - step through
+REFRESH_STEPS = (0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0)
 
 DEFAULT_SUGGESTIONS = ("firefox", "port:443", "192.168.", "suspicious")
 MAX_SUGGESTIONS = 8
@@ -133,6 +151,20 @@ def format_duration(seconds: float) -> str:
     if minutes:
         return f"{minutes}m {secs:02d}s"
     return f"{secs}s"
+
+
+def format_seconds(seconds: float) -> str:
+    """0.25 -> "0.25s", 2.0 -> "2s" """
+    return f"{seconds:.2f}".rstrip("0").rstrip(".") + "s"
+
+
+def ip_sort_key(ip: str) -> tuple:
+    """Order addresses numerically: IPv4 before IPv6, anything else last"""
+    try:
+        address = ipaddress.ip_address(ip)
+    except ValueError:
+        return (9, 0, ip or "")
+    return (address.version, int(address), "")
 
 
 def group_by_process(rows) -> list:
@@ -1024,6 +1056,266 @@ class ListeningScreen(ModalScreen):
         self.dismiss(None)
 
 
+class SortModal(ModalScreen):
+    """
+    Choose the sort column and its direction: Space selects the highlighted
+    column, left/right switches the direction of the highlighted column, Enter
+    applies. Dismisses with (column key, descending) or None when cancelled.
+    """
+
+    CSS = """
+    SortModal {
+        align: center middle;
+    }
+
+    #sort_dialog {
+        width: 46;
+        max-width: 100%;
+        height: auto;
+        max-height: 100%;
+        border: solid $accent;
+        background: $surface;
+    }
+
+    #sort_title {
+        padding: 0 1;
+        text-style: bold;
+    }
+
+    #sort_columns {
+        height: auto;
+        max-height: 100%;
+        margin: 0 1;
+    }
+
+    #sort_help {
+        height: auto;
+        padding: 0 2;
+        color: $text-muted;
+    }
+    """
+
+    BINDINGS = [
+        Binding("escape", "cancel", "Cancel"),
+        Binding("s", "cancel", "Cancel", show=False),
+        Binding("q", "cancel", "Cancel", show=False),
+        Binding("space", "mark", "Select column"),
+        # priority: the list would otherwise take Enter for itself
+        Binding("enter", "apply", "Apply", priority=True),
+        Binding("left", "toggle_direction", "Direction"),
+        Binding("right", "toggle_direction", "Direction", show=False),
+    ]
+
+    def __init__(self, column: str = DEFAULT_SORT[0], descending: bool = DEFAULT_SORT[1]):
+        super().__init__()
+        self.current = column
+        # Every column remembers its own direction while the dialog is open
+        self.directions = {key: default for key, _, default in SORT_COLUMNS}
+        self.directions[column] = descending
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="sort_dialog"):
+            yield Label("Sort by", id="sort_title")
+            yield OptionList(id="sort_columns")
+            yield Static(Text("↑/↓ move   Space select column (●)\n←/→ direction   Enter apply   Esc cancel"),
+                         id="sort_help")
+
+    def on_mount(self) -> None:
+        keys = [key for key, _, _ in SORT_COLUMNS]
+        self._fill(keys.index(self.current) if self.current in keys else 0)
+        self.query_one("#sort_columns", OptionList).focus()
+
+    def _fill(self, highlighted: int) -> None:
+        option_list = self.query_one("#sort_columns", OptionList)
+        option_list.clear_options()
+        option_list.add_options([
+            Option(Text(f"{'●' if key == self.current else ' '} {label:<13}"
+                        f"{'▼ descending' if self.directions[key] else '▲ ascending'}"), id=key)
+            for key, label, _ in SORT_COLUMNS
+        ])
+        option_list.highlighted = highlighted
+
+    def selection(self) -> Tuple[str, bool]:
+        """(column key, descending) of the highlighted line"""
+        index = self.query_one("#sort_columns", OptionList).highlighted or 0
+        key = SORT_COLUMNS[index][0]
+        return key, self.directions[key]
+
+    def action_toggle_direction(self) -> None:
+        index = self.query_one("#sort_columns", OptionList).highlighted or 0
+        key = SORT_COLUMNS[index][0]
+        self.directions[key] = not self.directions[key]
+        self._fill(index)
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        """Click on a column: select it, like Space"""
+        event.stop()
+        self.current = SORT_COLUMNS[event.option_index][0]
+        self._fill(event.option_index)
+
+    def action_mark(self) -> None:
+        """Space: make the highlighted column the sort column; the dialog stays open"""
+        index = self.query_one("#sort_columns", OptionList).highlighted or 0
+        self.current = SORT_COLUMNS[index][0]
+        self._fill(index)
+
+    def action_apply(self) -> None:
+        """Enter: sort by the selected (●) column in the direction shown for it"""
+        self.dismiss((self.current, self.directions[self.current]))
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
+class ChartArea(Static):
+    """The drawing area of the chart; tells its screen when its size changed"""
+
+    def on_resize(self, event) -> None:
+        handler = getattr(self.screen, "refresh_chart", None)
+        if handler is not None:
+            handler()
+
+
+class ChartScreen(ModalScreen):
+    """Traffic over time, of everything or of one process"""
+
+    CSS = """
+    ChartScreen {
+        align: center middle;
+    }
+
+    #chart_dialog {
+        width: 100%;
+        height: 100%;
+        border: solid $accent;
+        background: $surface;
+    }
+
+    #chart_title, #chart_legend, #chart_help {
+        height: auto;
+        padding: 0 1;
+    }
+
+    #chart_title {
+        text-style: bold;
+    }
+
+    #chart_area {
+        height: 1fr;
+        padding: 0 1;
+    }
+    """
+
+    BINDINGS = [
+        Binding("escape", "close", "Close"),
+        Binding("q", "close", "Close", show=False),
+        Binding("c", "close", "Close", show=False),
+        Binding("p", "close", "Close", show=False),
+        Binding("left", "change_range(-1)", "Shorter"),
+        Binding("right", "change_range(1)", "Longer"),
+        Binding("m", "cycle_mode", "In/Out"),
+        Binding("b", "set_mode('both')", "Both", show=False),
+        Binding("i", "set_mode('in')", "In", show=False),
+        Binding("o", "set_mode('out')", "Out", show=False),
+    ] + [Binding(str(number), f"set_range({number - 1})", label, show=False)
+         for number, (label, _) in enumerate(RANGES, 1)]
+
+    # How often to look for new samples; drawing only happens when there are any
+    CHECK_INTERVAL = 0.1
+
+    def __init__(self, history, key=None, title: str = "all connections",
+                 range_index: int = 1, mode: str = "both"):
+        super().__init__()
+        self.history = history          # TrafficHistory
+        self.key = key                  # (pid, name), or None for everything
+        self.subject = title
+        self.range_index = max(0, min(len(RANGES) - 1, range_index))
+        self.mode = mode if mode in MODES else "both"
+        self.points = []                # what is currently drawn
+        self._drawn = None              # history version, size and settings of the last drawing
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="chart_dialog"):
+            yield Static(Text(""), id="chart_title")
+            yield Static(Text(""), id="chart_legend")
+            yield ChartArea(Text(""), id="chart_area")
+            yield Static(Text(""), id="chart_help")
+
+    def on_mount(self) -> None:
+        self.refresh_chart()
+        self.set_interval(self.CHECK_INTERVAL, self.refresh_chart)
+
+    @property
+    def seconds(self) -> int:
+        return RANGES[self.range_index][1]
+
+    def refresh_chart(self) -> None:
+        """Redraw if there is new data or the size or settings changed"""
+        area = self.query_one("#chart_area", ChartArea)
+        # content_size excludes the padding
+        width, height = area.content_size.width, area.content_size.height
+        state = (self.history.version, width, height, self.range_index, self.mode)
+        if state == self._drawn:
+            return
+        self._drawn = state
+
+        seconds = self.seconds
+        self.points = self.history.points(self.key, seconds, max(0, width - GUTTER) * 2)
+        area.update(render_chart(self.points, width, height, self.mode,
+                                 self.history.ended, seconds, format_bytes))
+
+        started = self.history.started
+        title = Text(f"Traffic: {self.subject}")
+        if started is not None:
+            title.append("   recorded since " + time.strftime(
+                "%H:%M:%S" if time.time() - started < 86400 else "%d %b %H:%M",
+                time.localtime(started)), style="dim")
+        self.query_one("#chart_title", Static).update(title)
+        self.query_one("#chart_legend", Static).update(self.legend())
+        self.query_one("#chart_help", Static).update(self.help_line())
+
+    def legend(self) -> Text:
+        """Current, average and peak rate and the amount transferred in the range shown"""
+        stats = summarize(self.points, self.history.totals(self.key, self.seconds))
+        text = Text()
+        for name, label, style in (("in", "▲ In ", IN_STYLE), ("out", "▼ Out", OUT_STYLE)):
+            if self.mode not in ("both", name):
+                continue
+            values = stats[name]
+            if text:
+                text.append("\n")
+            text.append(label, style=f"bold {style}")
+            text.append(f"  now {format_bytes(values['now']) + '/s':<10}"
+                        f"avg {format_bytes(values['avg']) + '/s':<10}"
+                        f"peak {format_bytes(values['peak']) + '/s':<10}"
+                        f"total {format_bytes(values['total'])}")
+        return text
+
+    def help_line(self) -> Text:
+        text = Text("←/→ range  ", style="dim")
+        for index, (label, _) in enumerate(RANGES):
+            text.append(f" {label} ", style="reverse bold" if index == self.range_index else "dim")
+        text.append(f"   m: {MODE_LABELS[self.mode]}   Esc close", style="dim")
+        return text
+
+    def action_change_range(self, delta: int) -> None:
+        self.action_set_range(self.range_index + delta)
+
+    def action_set_range(self, index: int) -> None:
+        self.range_index = max(0, min(len(RANGES) - 1, index))
+        self.refresh_chart()
+
+    def action_cycle_mode(self) -> None:
+        self.action_set_mode(MODES[(MODES.index(self.mode) + 1) % len(MODES)])
+
+    def action_set_mode(self, mode: str) -> None:
+        self.mode = mode
+        self.refresh_chart()
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+
 class DebugDisplay(Static):
     """Shows the most recent debug messages (--debug)"""
 
@@ -1093,7 +1385,12 @@ class WTFCallsApp(App):
         Binding("space", "toggle_freeze", "Freeze"),
         Binding("/", "open_search", "Search"),
         Binding("ctrl+l", "clear_search", "Clear search", show=False),
-        Binding("s", "cycle_sort", "Sort"),
+        Binding("s", "open_sort", "Sort"),
+        Binding("c", "show_chart(False)", "Chart"),
+        Binding("p", "show_chart(True)", "Process chart", show=False),
+        Binding("plus,equals_sign", "change_interval(-1)", "Faster", show=False),
+        Binding("minus", "change_interval(1)", "Slower", show=False),
+        Binding("A", "toggle_auto_interval", "Auto refresh", show=False),
         Binding("t", "toggle_rates", "Total/Rate"),
         Binding("e", "export", "Export"),
         Binding("k", "kill_process", "Kill"),
@@ -1110,7 +1407,14 @@ class WTFCallsApp(App):
                  allow_kill: bool = True, **kwargs):
         super().__init__(**kwargs)
         self.config = config
-        self.refresh_interval = max(0.1, float(config.get('poll_interval') or 1.0))
+        # 'auto': the interval follows the cost of a poll and the activity (see pacing.py)
+        # (the default when no interval is given)
+        self.auto_interval = config.get('poll_interval') in (None, 'auto')
+        self.refresh_interval = 1.0 if self.auto_interval else \
+            max(0.1, float(config.get('poll_interval') or 1.0))
+        self._startup_interval = self.refresh_interval
+        self._refresh_timer = None
+        self._pacer = AutoInterval(self.refresh_interval)
 
         self.dns_resolver = dns_resolver or DNSResolver(
             enable_resolution=not config.get('show_ip', False))
@@ -1134,7 +1438,7 @@ class WTFCallsApp(App):
         self.grouped = False     # one summary row per process
         self.expanded = set()    # (pid, name) of processes expanded in the grouped view
         self._group_count = 0
-        self.sort_mode = 0       # index into SORT_MODES
+        self.sort_column, self.sort_desc = DEFAULT_SORT   # key from SORT_COLUMNS, descending?
         self.show_rates = False  # In/Out columns: totals or bytes/second
 
         self.connection_table: Optional[ConnectionTable] = None
@@ -1159,7 +1463,7 @@ class WTFCallsApp(App):
         self._apply_widths()
         await self.refresh_data()
         self.debug(f"startup: {len(self.tracker.active_connections)} connections")
-        self.set_interval(self.refresh_interval, self._timer_tick)
+        self._refresh_timer = self.set_interval(self.refresh_interval, self._timer_tick)
 
     def on_unmount(self) -> None:
         self.dns_resolver.shutdown()
@@ -1192,8 +1496,15 @@ class WTFCallsApp(App):
         async with self._poll_lock:
             try:
                 if not self.frozen:
+                    before = set(self.tracker.active_connections)
+                    started = time.monotonic()
                     # Collecting spawns subprocesses and reads /proc: keep it off the UI loop
                     await asyncio.to_thread(self.tracker.poll)
+                    if self.auto_interval:
+                        # Fast while connections come and go or a chart is watched
+                        active = (set(self.tracker.active_connections) != before
+                                  or isinstance(self.screen, ChartScreen))
+                        self._set_interval(self._pacer.update(time.monotonic() - started, active))
                 self._error = ""
             except Exception as exc:
                 logger.exception("Polling connections failed")
@@ -1214,7 +1525,7 @@ class WTFCallsApp(App):
         # While frozen, time stands still too: nothing ages out of NEW/CLOSED
         now = self.frozen_timestamp if self.frozen and self.frozen_timestamp else time.time()
         view = self.tracker.view(now, self.conn_filter, self.current_search_filter,
-                                 self.dns_resolver.resolve, self._sort_key())
+                                 self.dns_resolver.resolve, *self._sort_order())
 
         self._visible = view.rows
         if self.grouped:
@@ -1231,14 +1542,12 @@ class WTFCallsApp(App):
         """Table rows for the per-process view: one summary row per process,
         followed by its connections when the process is expanded"""
         groups = group_by_process(rows)
-        traffic = SORT_MODES[self.sort_mode][1]
-        if traffic in ("traffic_in", "traffic_out"):
+        if self.sort_column in ("in", "out"):
             # Order processes by their total, like the connections are
-            attr = {("traffic_in", False): "bytes_received", ("traffic_in", True): "rate_received",
-                    ("traffic_out", False): "bytes_sent", ("traffic_out", True): "rate_sent"}[
-                        (traffic, self.show_rates)]
-            groups.sort(key=lambda g: -sum(getattr(r.conn, attr, 0) or 0 for r in g[1]
-                                           if getattr(r.conn, 'traffic_measured', False)))
+            attr = self._traffic_attr()
+            groups.sort(key=lambda g: sum(getattr(r.conn, attr, 0) or 0 for r in g[1]
+                                          if getattr(r.conn, 'traffic_measured', False)),
+                        reverse=self.sort_desc)
 
         self._rows = {}
         self._group_count = len(groups)
@@ -1310,17 +1619,38 @@ class WTFCallsApp(App):
         monitor = self.tracker.security_monitor
         return monitor.alert_history if monitor is not None else []
 
-    def _sort_key(self):
-        key = SORT_MODES[self.sort_mode][1]
-        if key == "traffic_in":
-            attr = "rate_received" if self.show_rates else "bytes_received"
-        elif key == "traffic_out":
-            attr = "rate_sent" if self.show_rates else "bytes_sent"
-        else:
-            return key
-        # Largest first; sockets without counters last
-        return lambda row: (not getattr(row.conn, 'traffic_measured', False),
-                            -(getattr(row.conn, attr, 0) or 0))
+    def _traffic_attr(self) -> str:
+        """The connection attribute behind the In or Out column as currently shown"""
+        if self.sort_column == "in":
+            return "rate_received" if self.show_rates else "bytes_received"
+        return "rate_sent" if self.show_rates else "bytes_sent"
+
+    def _sort_order(self):
+        """(sort key or None for the default order, reverse) for tracker.view()"""
+        column, desc = self.sort_column, self.sort_desc
+        if column == "status":
+            # Ascending is the tracker's own order: new, active, closed
+            return (lambda row: STATUS_RANK[row.status], True) if desc else (None, False)
+        if column in ("in", "out"):
+            attr = self._traffic_attr()
+            # Sockets without counters come last in both directions
+            if desc:
+                return (lambda row: (getattr(row.conn, 'traffic_measured', False),
+                                     getattr(row.conn, attr, 0) or 0)), True
+            return (lambda row: (not getattr(row.conn, 'traffic_measured', False),
+                                 getattr(row.conn, attr, 0) or 0)), False
+        resolve = self.dns_resolver.resolve
+        keys = {
+            "pid": lambda row: row.conn.pid,
+            "program": lambda row: ((row.conn.process_name or "").lower(), row.conn.pid),
+            "local": lambda row: ip_sort_key(row.conn.lip),
+            "lport": lambda row: row.conn.lp,
+            "remote": lambda row: (resolve(row.conn.rip) or "").lower(),
+            "rport": lambda row: (row.conn.rp, row.conn.rip),
+            "dir": lambda row: row.conn.direction,
+            "security": lambda row: SECURITY_RANK[security_label(row.conn)],
+        }
+        return keys[column], desc
 
     def _render_status(self) -> None:
         if not self.status_display:
@@ -1339,8 +1669,12 @@ class WTFCallsApp(App):
             parts.append("FROZEN at " + time.strftime("%H:%M:%S", time.localtime(self.frozen_timestamp)))
         if self.grouped:
             parts.append(f"Grouped: {self._group_count} processes")
-        if self.sort_mode:
-            parts.append(f"Sort: {SORT_MODES[self.sort_mode][0]}")
+        if (self.sort_column, self.sort_desc) != DEFAULT_SORT:
+            parts.append(f"Sort: {SORT_LABELS[self.sort_column]} {'▼' if self.sort_desc else '▲'}")
+        if self.auto_interval:
+            parts.append(f"Refresh: auto {format_seconds(self.refresh_interval)}")
+        elif self.refresh_interval != self._startup_interval:
+            parts.append(f"Refresh: {format_seconds(self.refresh_interval)}")
         if self.current_search_filter:
             parts.append(f"Search: {self.current_search_filter}")
         if self._error:
@@ -1450,9 +1784,69 @@ class WTFCallsApp(App):
         self.current_search_filter = ""
         self.update_display()
 
-    def action_cycle_sort(self) -> None:
-        self.sort_mode = (self.sort_mode + 1) % len(SORT_MODES)
+    def action_open_sort(self) -> None:
+        """Choose the sort column and direction"""
+        if len(self.screen_stack) > 1:
+            return
+        self.push_screen(SortModal(self.sort_column, self.sort_desc), self._on_sort_result)
+
+    def _on_sort_result(self, choice: Optional[Tuple[str, bool]]) -> None:
+        if choice is None:
+            return  # cancelled: keep the current order
+        self.sort_column, self.sort_desc = choice
         self.update_display()
+
+    def action_change_interval(self, direction: int) -> None:
+        """Refresh more often (-1) or less often (+1)"""
+        current = self.refresh_interval
+        if direction < 0:
+            steps = [s for s in REFRESH_STEPS if s < current - 1e-9]
+            new = steps[-1] if steps else current
+        else:
+            steps = [s for s in REFRESH_STEPS if s > current + 1e-9]
+            new = steps[0] if steps else current
+        self.auto_interval = False   # a manual choice ends the automatic mode
+        self._set_interval(new)
+        self.flash(f"Refresh every {format_seconds(new)}")
+
+    def _set_interval(self, seconds: float) -> None:
+        """Poll every `seconds` from now on"""
+        if seconds == self.refresh_interval:
+            return
+        self.refresh_interval = seconds
+        if self._refresh_timer is not None:
+            self._refresh_timer.stop()
+            self._refresh_timer = self.set_interval(seconds, self._timer_tick)
+
+    def action_toggle_auto_interval(self) -> None:
+        """Let the refresh interval adapt itself / keep the current one"""
+        self.auto_interval = not self.auto_interval
+        if self.auto_interval:
+            self._pacer = AutoInterval(self.refresh_interval)
+            self.flash("Refresh interval: automatic")
+        else:
+            self.flash(f"Refresh every {format_seconds(self.refresh_interval)}")
+
+    def _chart_key(self):
+        """(pid, name) of the process under the cursor, or None"""
+        if not self.connection_table:
+            return None
+        row = self._rows.get(self.connection_table.cursor_key() or "")
+        return (row.conn.pid, row.conn.process_name) if row is not None else None
+
+    def action_show_chart(self, process: bool = False) -> None:
+        """Traffic over time: of everything, or of the selected row's process"""
+        if len(self.screen_stack) > 1:
+            return
+        key = None
+        title = "all connections"
+        if process:
+            key = self._chart_key()
+            if key is None:
+                self.flash("No connection selected")
+                return
+            title = f"{key[1] or '?'} (PID {key[0] or 'unknown'})"
+        self.push_screen(ChartScreen(self.tracker.history, key, title))
 
     def action_toggle_rates(self) -> None:
         """Switch the In/Out columns between total bytes and bytes per second"""

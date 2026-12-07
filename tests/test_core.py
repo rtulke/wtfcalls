@@ -6,8 +6,11 @@ import pytest
 from wtfcalls.collector import parse_lsof_output
 from wtfcalls.connection import Connection, normalize_ip
 from wtfcalls.dns_resolver import DNSResolver
+from wtfcalls.chart import nice_ceiling, render_chart, summarize
 from wtfcalls.filters import ConnectionFilter, FilterError, matches_search, parse_int_ranges
 from helpers import FakeCollector, FakeTraffic, make_conn
+from wtfcalls.history import RateSeries, TrafficHistory
+from wtfcalls.pacing import AutoInterval
 from wtfcalls.security import SecurityConfigError, SecurityMonitor, ThreatIntelligence, compile_condition
 from wtfcalls.tracker import ConnectionTracker
 from wtfcalls.traffic import TrafficMonitor, parse_nettop_output, parse_ss_output
@@ -770,3 +773,144 @@ def test_close_connection_for_real():
     finally:
         for sock in (victim, victim_peer, bystander, bystander_peer, server):
             sock.close()
+
+
+# ------------------------------------------------------------------- history
+
+def rounded(points):
+    return [None if p is None else (round(p[0], 6), round(p[1], 6)) for p in points]
+
+
+def test_rate_series_buckets_and_ranges():
+    series = RateSeries(1000.0)
+    for second in range(1, 121):                     # 2 minutes at 100 B/s out, 300 B/s in
+        series.add(1000.0 + second, 100, 300)
+
+    points = series.points(60, 30)
+    assert len(points) == 30
+    assert all(p == pytest.approx((100, 300)) for p in points)
+
+    # A range longer than the recording: nothing before the start, same rates after it
+    points = series.points(240, 24)
+    assert points[:12] == [None] * 12
+    assert all(p == pytest.approx((100, 300)) for p in points[12:])
+
+    # Coarser tiers hold the same data (1 h is read from the 15 s buckets)
+    points = series.points(3600, 60)
+    known = [p for p in points if p is not None]
+    assert len(known) == 2 and all(p == pytest.approx((100, 300)) for p in known)
+    stats = summarize(points, series.totals(3600))
+    assert stats['in']['total'] == pytest.approx(36000) and stats['in']['avg'] == pytest.approx(300)
+    assert stats['out']['peak'] == pytest.approx(100) and series.totals(60)[2] == 60
+
+    # A sample after a long pause is spread over the pause, not shown as a spike
+    series.add(1180.0, 6000, 0)
+    assert all(p == pytest.approx((100, 0)) for p in series.points(60, 6))
+
+    # Time after the last sample counts as silence when a later end is asked for
+    points = series.points(60, 6, end=1210.0)
+    assert rounded(points) == [(100, 0)] * 3 + [(0, 0)] * 3
+
+
+def test_rate_series_keeps_only_its_capacity():
+    series = RateSeries(0.0, tiers=((1.0, 10), (10.0, 6)))
+    for second in range(1, 301):
+        series.add(float(second), 10, 0)
+    assert all(len(tier.buckets) <= tier.capacity + 64 for tier in series._tiers)
+    assert all(p == pytest.approx((10, 0)) for p in series.points(10, 5))
+    # Beyond what the last tier holds, old data is simply gone
+    assert rounded(series.points(60, 6)) == [(10, 0)] * 6
+
+
+def test_tracker_records_traffic_history():
+    RIP = "93.184.216.34"                            # make_conn's default remote address
+    tracker, collector = make_tracker([A, B])
+    traffic = tracker.traffic_monitor
+    a_socket = ("192.168.1.10", A["lp"], RIP, A["rp"])
+    traffic.counters[a_socket] = (10_000, 50_000)
+
+    tracker.poll(now=1000)                           # baseline: old totals are not traffic
+    traffic.counters[a_socket] = (10_500, 52_000)
+    tracker.poll(now=1001)
+    tracker.poll(now=1002)                           # nothing transferred
+    history = tracker.history
+    assert history.started == 1000 and history.ended == 1002
+    assert rounded(history.points(None, 2, 2)) == [(500, 2000), (0, 0)]
+    assert rounded(history.points((A["pid"], A["name"]), 2, 2)) == [(500, 2000), (0, 0)]
+    assert history.points((B["pid"], B["name"]), 2, 2) == [None, None]     # no counters at all
+
+    # A connection that appears later counts from its first byte
+    collector.specs = [A, B, C]
+    traffic.counters[("192.168.1.10", C["lp"], RIP, C["rp"])] = (300, 0)
+    tracker.poll(now=1003)
+    assert rounded(history.points(None, 1, 1)) == [(300, 0)]
+    assert rounded(history.points((C["pid"], C["name"]), 1, 1)) == [(300, 0)]
+
+    # Counters that only become readable later set a baseline instead of a spike
+    traffic.counters[("192.168.1.10", B["lp"], RIP, B["rp"])] = (7_000_000, 0)
+    tracker.poll(now=1004)
+    assert rounded(history.points(None, 1, 1)) == [(0, 0)]
+
+    # A discarded poll (frozen display) records nothing; reset starts over
+    tracker.paused = True
+    tracker.poll(now=1005)
+    assert history.ended == 1004
+    tracker.reset()
+    assert history.started is None and history.points(None, 60, 4) == [None] * 4
+
+
+def test_history_forgets_idle_processes():
+    history = TrafficHistory()
+    history.MAX_PROCESSES = 3
+    for index in range(6):
+        history.record(1000.0 + index, (1, 1), {(index, "p"): (1, 1)})
+    assert len(history._processes) <= 4 and (5, "p") in history._processes
+
+
+def test_render_chart():
+    assert nice_ceiling(0) == 1024 and nice_ceiling(1500) == 2048 and nice_ceiling(3.5 * 1024**2) == 4 * 1024**2
+
+    points = [None] * 60 + [(1000.0 * i, 4000.0 * i) for i in range(1, 61)]
+    for mode in ("both", "in", "out"):
+        text = render_chart(points, 70, 16, mode, end=1_700_000_000, seconds=60)
+        lines = text.plain.split("\n")
+        assert len(lines) == 16 and all(len(line) <= 70 for line in lines)
+        assert any(0x2800 < ord(ch) <= 0x28ff for ch in text.plain)
+        assert "/s" in lines[0] and ":" in lines[-1]              # scale and clock times
+        # The empty first half of the range stays empty
+        assert all(not line[10:38].strip("─ ") for line in lines[:-1])
+
+    both = render_chart(points, 70, 16, "both", end=1_700_000_000, seconds=60).plain.split("\n")
+    assert "300.0K/s" in both[0] and "300.0K/s" in both[-2]       # one scale for both halves
+    assert render_chart([], 70, 16).plain.count("no traffic recorded yet") == 1
+    assert "too small" in render_chart(points, 12, 3).plain
+    # More or fewer points than columns: still exactly the requested size
+    assert len(render_chart(points * 3, 40, 8).plain.split("\n")) == 8
+
+
+def test_auto_interval():
+    pacer = AutoInterval(1.0)
+    # Cheap polls and activity: as fast as allowed
+    assert pacer.update(0.01, active=True) == 0.25
+    # Nothing changes: slower step by step, settling at the idle interval
+    steps = [pacer.update(0.01, active=False) for _ in range(12)]
+    assert steps == sorted(steps) and steps[0] == pytest.approx(0.31) and steps[-1] == 2.0
+    assert pacer.update(0.01, active=True) == 0.25       # activity: fast again at once
+
+    # Expensive polls take at most about a tenth of the time, also when active
+    slow = AutoInterval(1.0)
+    for _ in range(20):
+        interval = slow.update(0.2, active=True)
+    assert interval == pytest.approx(2.0)
+    for _ in range(40):
+        interval = slow.update(5.0, active=False)
+    assert interval == 10.0                              # but never slower than the maximum
+
+
+def test_cli_poll_interval_auto():
+    from wtfcalls.cli import parse_arguments
+    assert parse_arguments([]).poll_interval == "auto"              # the default
+    assert parse_arguments(["-p", "auto"]).poll_interval == "auto"
+    assert parse_arguments(["-p", "0.5"]).poll_interval == 0.5
+    with pytest.raises(SystemExit):
+        parse_arguments(["-p", "fast"])

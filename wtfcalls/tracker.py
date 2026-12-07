@@ -14,6 +14,7 @@ from typing import Callable, Dict, List, NamedTuple, Optional, Tuple
 
 from .collector import EnhancedConnectionCollector
 from .filters import ConnectionFilter, matches_search
+from .history import TrafficHistory
 from .security import SecurityMonitor
 from .traffic import TrafficMonitor
 
@@ -52,6 +53,7 @@ class ConnectionTracker:
         self.new_connections: Dict[Tuple, float] = {}             # key -> first seen
         self.closed_connections: Dict[Tuple, Tuple[object, float]] = {}  # key -> (conn, closed at)
         self.listening: List[dict] = []   # listening sockets seen by the last poll
+        self.history = TrafficHistory()   # traffic over time, in total and per process
 
         # While True, polls still run but their results are discarded (frozen display)
         self.paused = False
@@ -104,9 +106,12 @@ class ConnectionTracker:
             if self.security_monitor is not None:
                 alerts = self.security_monitor.check_connections(current)
 
+            total, per_process = self._transferred(previous, current, primed)
+
             with self._state_lock:
                 if self.paused:
                     return []
+                self.history.record(now, total, per_process)
                 self.active_connections = current
                 self.listening = listening
                 self.new_connections = new
@@ -115,9 +120,52 @@ class ConnectionTracker:
 
             return alerts
 
+    @staticmethod
+    def _transferred(previous: Dict, current: Dict, primed: bool):
+        """
+        Bytes (sent, received) transferred since the previous poll: in total
+        and per process {(pid, name): (sent, received)}.
+
+        Counted per socket, so a socket shared by several processes adds to
+        the total once (and to each of those processes). A socket seen for the
+        first time counts in full; one that was there before without counters
+        only sets its baseline.
+        """
+        def socket_of(conn):
+            return (getattr(conn, 'proto', 'tcp'), conn.lip, conn.lp, conn.rip, conn.rp)
+
+        known = set()
+        before = {}
+        for conn in previous.values():
+            known.add(socket_of(conn))
+            if getattr(conn, 'traffic_measured', False):
+                before[socket_of(conn)] = (conn.bytes_sent, conn.bytes_received)
+
+        sockets = {}
+        per_process = {}
+        for conn in current.values():
+            if not getattr(conn, 'traffic_measured', False):
+                continue
+            socket = socket_of(conn)
+            old = before.get(socket)
+            if old is not None:
+                delta = (max(0, conn.bytes_sent - old[0]), max(0, conn.bytes_received - old[1]))
+            elif primed and socket not in known:
+                delta = (conn.bytes_sent, conn.bytes_received)
+            else:
+                delta = (0, 0)
+            sockets[socket] = delta
+            process = per_process.setdefault((conn.pid, conn.process_name), [0, 0])
+            process[0] += delta[0]
+            process[1] += delta[1]
+
+        total = (sum(d[0] for d in sockets.values()), sum(d[1] for d in sockets.values()))
+        return total, {key: tuple(value) for key, value in per_process.items()}
+
     def reset(self) -> None:
         """Forget everything; the next poll establishes a fresh baseline"""
         with self._poll_lock:
+            self.history.clear()
             if self.traffic_monitor is not None:
                 self.traffic_monitor.reset()
             with self._state_lock:
@@ -162,11 +210,13 @@ class ConnectionTracker:
              conn_filter: Optional[ConnectionFilter] = None,
              search: str = "",
              resolve: Optional[Callable[[str], str]] = None,
-             sort_key: Optional[Callable[[Row], tuple]] = None) -> View:
+             sort_key: Optional[Callable[[Row], tuple]] = None,
+             reverse: bool = False) -> View:
         """
         The connections to display at time `now`, filtered and sorted
         (new first, then active, then recently closed). With sort_key the
-        rows are ordered by it instead; the default order breaks ties.
+        rows are ordered by it instead (descending with reverse); the default
+        order breaks ties.
         """
         now = time.time() if now is None else now
         with self._state_lock:
@@ -205,7 +255,8 @@ class ConnectionTracker:
         rows.sort(key=lambda r: (_STATUS_ORDER[r.status], (r.conn.process_name or '').lower(),
                                  r.conn.pid, r.conn.rip, r.conn.rp, r.conn.lp))
         if sort_key is not None:
-            rows.sort(key=sort_key)   # stable: keeps the default order within ties
+            # stable: keeps the default order within ties, also when reversed
+            rows.sort(key=sort_key, reverse=reverse)
 
         return View(rows, counts[STATUS_NEW] + counts[STATUS_ACTIVE],
                     counts[STATUS_NEW], counts[STATUS_CLOSED], suspicious)

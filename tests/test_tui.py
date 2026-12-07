@@ -5,12 +5,15 @@ import pytest
 
 pytest.importorskip("textual")
 
+from wtfcalls.chart import RANGES
 from wtfcalls.filters import ConnectionFilter
 from helpers import FakeCollector, FakeResolver, FakeTraffic
 from wtfcalls.security import SecurityMonitor
 from wtfcalls.tracker import ConnectionTracker
-from wtfcalls.tui import (ConnectionTable, SearchModal, WTFCallsApp, address_widths,
-                          fit, format_bytes)
+from wtfcalls.tui import (SORT_COLUMNS, ChartScreen, ConnectionTable, SearchModal, SortModal,
+                          WTFCallsApp, address_widths, fit, format_bytes)
+
+RANGE_LABELS = [label for label, _ in RANGES]
 
 FIREFOX = dict(pid=10, name="firefox", lp=50001, rip="93.184.216.34", rp=443)
 SSH = dict(pid=20, name="ssh", lp=50002, rip="10.0.0.7", rp=22)
@@ -50,6 +53,28 @@ async def settle(pilot, polls=2):
     for _ in range(polls):
         await pilot.app.refresh_data()
     await pilot.pause()
+
+
+async def pick_sort(pilot, column_key, flip=False):
+    """Open the sort dialog, move to the column, optionally switch its direction, apply"""
+    app = pilot.app
+    await pilot.press("s")
+    await pilot.pause()
+    assert isinstance(app.screen, SortModal)
+    keys = [key for key, _, _ in SORT_COLUMNS]
+    current = keys.index(app.screen.selection()[0])
+    steps = keys.index(column_key) - current
+    if steps:
+        await pilot.press(*(["down" if steps > 0 else "up"] * abs(steps)))
+    if flip:
+        await pilot.press("right")
+    # Space selects the column and keeps the dialog open, Enter applies
+    await pilot.press("space")
+    await pilot.pause()
+    assert isinstance(app.screen, SortModal) and app.screen.current == column_key
+    await pilot.press("enter")
+    await pilot.pause()
+    assert not isinstance(app.screen, SortModal)
 
 
 def test_helpers():
@@ -298,20 +323,41 @@ def test_detail_dialog_sort_rates_export(tmp_path):
             await pilot.pause()
             assert app.is_running and not isinstance(app.screen, DetailModal)
 
-            # s cycles the sort order: status -> process -> in -> out -> remote port
+            # s opens the sort dialog: Space picks a column, left/right switches the direction
             assert column(app, "program") == ["firefox", "nc", "ssh"]
-            await pilot.press("s", "s")
-            await pilot.pause()
-            assert "Sort: in" in app.status_display.text
+            await pick_sort(pilot, "in")
+            assert "Sort: In ▼" in app.status_display.text
             assert column(app, "program") == ["ssh", "firefox", "nc"]      # 9000, 100, unmeasured
-            await pilot.press("s")
-            await pilot.pause()
+            await pick_sort(pilot, "in", flip=True)
+            assert "Sort: In ▲" in app.status_display.text
+            assert column(app, "program") == ["firefox", "ssh", "nc"]      # unmeasured stays last
+            await pick_sort(pilot, "out")
             assert column(app, "program") == ["ssh", "firefox", "nc"]      # 1000, 500, unmeasured
-            await pilot.press("s")
-            await pilot.pause()
+            await pick_sort(pilot, "rport")
             assert column(app, "rport") == ["22", "443", "4444"]
+            await pick_sort(pilot, "rport", flip=True)
+            assert column(app, "rport") == ["4444", "443", "22"]
+            await pick_sort(pilot, "remote")
+            assert column(app, "remote") == ["10.0.0.7", "203.0.113.9", "example.com"]
+            await pick_sort(pilot, "security")
+            assert column(app, "program")[0] == "nc"                       # worst first
+            await pick_sort(pilot, "status", flip=True)
+            assert "Sort: Status ▼" in app.status_display.text
+
+            # Esc keeps the current order, the dialog starts on the current column
             await pilot.press("s")
             await pilot.pause()
+            assert isinstance(app.screen, SortModal)
+            assert app.screen.selection() == ("status", True)
+            await pilot.press("down", "escape")
+            await pilot.pause()
+            assert (app.sort_column, app.sort_desc) == ("status", True)
+            # Moving alone selects nothing: Enter without Space keeps the column
+            await pilot.press("s", "down", "down", "enter")
+            await pilot.pause()
+            assert not isinstance(app.screen, SortModal)
+            assert (app.sort_column, app.sort_desc) == ("status", True)
+            await pick_sort(pilot, "status", flip=True)
             assert "Sort:" not in app.status_display.text
 
             # t switches the traffic columns to bytes/second
@@ -706,12 +752,10 @@ def test_grouped_view():
             await pilot.pause()
 
             # Sorting by traffic orders the processes by their totals
-            await pilot.press("s", "s", "s")                              # -> out
-            await pilot.pause()
+            await pick_sort(pilot, "out")
             assert [p for p in column(app, "program") if p[0] in "▸▾"] == \
                 ["▸ ssh", "▾ firefox", "▸ nc", "▸ sshd"]
-            await pilot.press("s", "s")                                   # back to status order
-            await pilot.pause()
+            await pick_sort(pilot, "status")
 
             # New connection inside a collapsed process shows on the summary row
             await pilot.press("home", "enter")                            # collapse firefox
@@ -810,4 +854,121 @@ def test_close_single_connection_flow(monkeypatch):
             await pilot.press("x")
             await pilot.pause()
             assert "disabled" in app.status_display.text
+    run(scenario())
+
+
+def test_refresh_interval_keys():
+    async def scenario():
+        app, _, _ = make_app([FIREFOX], poll_interval=1.0)
+        async with app.run_test(size=(140, 30)) as pilot:
+            await settle(pilot)
+            assert "Refresh:" not in app.status_display.text
+            await pilot.press("+")
+            await pilot.pause()
+            assert app.refresh_interval == 0.5 and "Refresh: 0.5s" in app.status_display.text
+            await pilot.press("+", "+", "+", "+")                # stops at the fastest step
+            await pilot.pause()
+            assert app.refresh_interval == 0.1
+            await pilot.press("-", "-", "-")
+            await pilot.pause()
+            assert app.refresh_interval == 1.0
+            # The new timer really polls
+            polls = app.tracker.history.version
+            await pilot.press("+", "+", "+")
+            await pilot.pause(0.5)
+            assert app.tracker.history.version > polls
+    run(scenario())
+
+
+def test_traffic_chart_screen():
+    async def scenario():
+        app, collector, traffic = make_app([FIREFOX, SSH])
+        firefox_socket = ("192.168.1.10", 50001, "93.184.216.34", 443)
+        ssh_socket = ("192.168.1.10", 50002, "10.0.0.7", 22)
+        traffic.counters[firefox_socket] = (1000, 5000)
+        traffic.counters[ssh_socket] = (100, 100)
+        async with app.run_test(size=(120, 30)) as pilot:
+            await settle(pilot)
+            traffic.counters[firefox_socket] = (51000, 905000)
+            traffic.counters[ssh_socket] = (2100, 100)
+            await settle(pilot)
+
+            await pilot.press("c")
+            await pilot.pause(0.3)
+            screen = app.screen
+            assert isinstance(screen, ChartScreen) and screen.key is None
+            assert RANGE_LABELS[screen.range_index] == "5m" and screen.mode == "both"
+            drawing = screen.query_one("#chart_area").render()
+            drawing = getattr(drawing, "plain", None) or str(drawing)
+            assert any(0x2800 < ord(ch) <= 0x28ff for ch in drawing)       # bars were drawn
+            legend = screen.legend().plain
+            assert "▲ In" in legend and "▼ Out" in legend and "total 878.9K" in legend   # 900000 B in
+
+            # m / i / o / b switch what is shown
+            await pilot.press("m")
+            await pilot.pause()
+            assert screen.mode == "in" and "▼ Out" not in screen.legend().plain
+            await pilot.press("o")
+            await pilot.pause()
+            assert screen.mode == "out" and "total 50.8K" in screen.legend().plain      # 52000 B out
+            await pilot.press("b")
+            await pilot.pause()
+            assert screen.mode == "both"
+
+            # Left/right and the number keys change the time range
+            await pilot.press("left", "left", "left")
+            await pilot.pause()
+            assert RANGE_LABELS[screen.range_index] == "1m"
+            await pilot.press("8")
+            await pilot.pause()
+            assert RANGE_LABELS[screen.range_index] == "4w"
+            await pilot.press("right")
+            await pilot.pause()
+            assert RANGE_LABELS[screen.range_index] == "4w" and "total 878.9K" in screen.legend().plain
+            await pilot.press("escape")
+            await pilot.pause()
+            assert not isinstance(app.screen, ChartScreen)
+
+            # p: only the process of the selected row
+            await pilot.press("down", "p")
+            await pilot.pause(0.3)
+            screen = app.screen
+            assert isinstance(screen, ChartScreen) and screen.key == (20, "ssh")
+            assert "ssh (PID 20)" in screen.query_one("#chart_title").render().plain
+            assert "total 2.0K" in screen.legend().plain.split("\n")[1]                # 2000 B out
+            await pilot.press("p")
+            await pilot.pause()
+            assert not isinstance(app.screen, ChartScreen)
+    run(scenario())
+
+
+def test_auto_refresh_interval():
+    async def scenario():
+        app, collector, _ = make_app([FIREFOX], poll_interval="auto")
+        async with app.run_test(size=(140, 30)) as pilot:
+            await settle(pilot, 1)
+            assert app.auto_interval and "Refresh: auto" in app.status_display.text
+            collector.specs = [FIREFOX, SSH]             # activity: fastest interval
+            await settle(pilot, 1)
+            assert app.refresh_interval == 0.25
+            await settle(pilot, 3)                       # quiet: backs off
+            assert 0.25 < app.refresh_interval <= 2.0
+            slower = app.refresh_interval
+            await pilot.press("c")                       # watching a chart keeps it fast
+            await pilot.pause()
+            await settle(pilot, 1)
+            assert app.refresh_interval == 0.25 < slower
+            await pilot.press("escape")
+            await pilot.pause()
+
+            await pilot.press("-")                       # a manual step ends the automatic mode
+            await pilot.pause()
+            assert not app.auto_interval and app.refresh_interval == 0.5
+            assert "auto" not in app.status_display.text
+            await pilot.press("A")
+            await pilot.pause()
+            assert app.auto_interval
+            await pilot.press("A")
+            await pilot.pause()
+            assert not app.auto_interval
     run(scenario())

@@ -98,6 +98,7 @@ work without activating it first. Run it as root to see the connections of all u
 | `Home` / `End` | First / last row |
 | `o` | Open files of the selected connection's process |
 | `k` | Terminate the process of the selected connection: asks first, then `y` = SIGTERM, `K` = SIGKILL |
+| `x` | Close only the selected TCP connection, the process keeps running (asks first; Linux, needs root) |
 | `Space` | Freeze / unfreeze the display |
 | `r` | Refresh now (also unfreezes) |
 | `R` | Reset: forget history, traffic and DNS cache |

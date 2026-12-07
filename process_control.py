@@ -9,7 +9,9 @@ connection was first seen, and psutil re-checks the process start time
 before any signal is sent.
 """
 import os
+import platform
 import signal
+import subprocess
 from typing import Optional
 
 import psutil
@@ -147,3 +149,43 @@ def signal_target(target: ProcessTarget, force: bool = False) -> str:
     except OSError as exc:
         raise ProcessControlError(f"Signalling {target.describe()} failed: {exc.strerror or exc}") from None
     return sig.name
+
+
+def _ss_address(ip: str) -> str:
+    return f"[{ip}]" if ":" in ip else ip
+
+
+def close_connection(conn) -> None:
+    """
+    Close one TCP connection without touching its process: the kernel aborts
+    the socket (the process sees a connection error, the peer a reset).
+
+    Linux only (`ss -K`, needs CONFIG_INET_DIAG_DESTROY) and root only.
+    Raises ProcessControlError when it cannot be done or nothing was closed.
+    """
+    if platform.system() != 'Linux':
+        raise ProcessControlError("Closing a single connection is only supported on Linux")
+    if getattr(conn, 'proto', 'tcp') != 'tcp':
+        raise ProcessControlError("Only TCP connections can be closed")
+    if os.geteuid() != 0:
+        raise ProcessControlError("Closing a single connection needs root (run wtfcalls with sudo)")
+
+    command = ['ss', '-K', '-H', '-t', '-n',
+               'src', _ss_address(conn.lip), 'sport', '=', f':{conn.lp}',
+               'dst', _ss_address(conn.rip), 'dport', '=', f':{conn.rp}']
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=5,
+                                errors='replace', stdin=subprocess.DEVNULL)
+    except FileNotFoundError:
+        raise ProcessControlError("The 'ss' tool (iproute2) is required to close connections") from None
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ProcessControlError(f"Closing the connection failed: {exc}") from None
+
+    if result.returncode != 0:
+        reason = result.stderr.strip().splitlines()[-1] if result.stderr.strip() else f"exit code {result.returncode}"
+        raise ProcessControlError(f"Closing the connection failed: {reason}")
+    # ss prints every socket it destroyed; no output means nothing matched
+    if not result.stdout.strip():
+        raise ProcessControlError(
+            "Nothing was closed: the connection is already gone "
+            "(or the kernel lacks CONFIG_INET_DIAG_DESTROY)")

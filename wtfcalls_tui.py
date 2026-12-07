@@ -22,8 +22,8 @@ from textual.widgets.option_list import Option
 
 from dns_resolver import DNSResolver
 from filters import ConnectionFilter, security_label
-from process_control import (ProcessControlError, ProcessTarget, describe_process,
-                             list_open_files, resolve_target, signal_target)
+from process_control import (ProcessControlError, ProcessTarget, close_connection,
+                             describe_process, list_open_files, resolve_target, signal_target)
 from tracker import STATUS_CLOSED, STATUS_NEW, ConnectionTracker
 from utils import ExportError, export_connections
 
@@ -455,6 +455,43 @@ class KillModal(ModalScreen):
 
     def action_cancel(self) -> None:
         self.dismiss(None)
+
+
+class ConfirmModal(ModalScreen):
+    """Yes/no question. Dismisses with True only on an explicit y."""
+
+    CSS = """
+    ConfirmModal {
+        align: center middle;
+    }
+
+    #confirm_dialog {
+        width: 76;
+        max-width: 100%;
+        height: auto;
+        max-height: 100%;
+        border: solid $error;
+        background: $surface;
+        padding: 0 1;
+    }
+    """
+
+    BINDINGS = [
+        Binding("y", "answer(True)", "Yes"),
+        Binding("n", "answer(False)", "No"),
+        Binding("escape", "answer(False)", "Cancel", show=False),
+    ]
+
+    def __init__(self, message: Text):
+        super().__init__()
+        self.message = message
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="confirm_dialog"):
+            yield Static(self.message, id="confirm_text")
+
+    def action_answer(self, answer: bool) -> None:
+        self.dismiss(answer)
 
 
 class KeyedTable(DataTable):
@@ -1064,6 +1101,7 @@ class WTFCallsApp(App):
         Binding("l", "show_listening", "Listening"),
         Binding("o", "show_open_files", "Files"),
         Binding("g", "toggle_group", "Group"),
+        Binding("x", "close_connection", "Cut", show=False),
     ]
 
     def __init__(self, config: dict, tracker: Optional[ConnectionTracker] = None,
@@ -1521,3 +1559,50 @@ class WTFCallsApp(App):
         """Switch between one row per connection and one row per process"""
         self.grouped = not self.grouped
         self.update_display()
+
+    def action_close_connection(self) -> None:
+        """Ask for confirmation, then close only the selected connection (Linux, root)"""
+        if len(self.screen_stack) > 1 or not self.connection_table:
+            return
+        if not self.allow_kill:
+            self.flash("Closing connections is disabled in this mode", 3.0)
+            return
+        key = self.connection_table.cursor_key() or ""
+        row = self._rows.get(key)
+        if row is None:
+            self.flash("No connection selected")
+            return
+        if key.startswith("group:"):
+            self.flash("Expand the process (Enter) and select one connection to close", 4.0)
+            return
+        if row.status == STATUS_CLOSED:
+            self.flash("This connection is already closed", 3.0)
+            return
+        conn = row.conn
+
+        message = Text()
+        message.append("Close this connection?\n\n", style="bold")
+        message.append(f"{'Process':<10}", style="bold")
+        message.append(f"{conn.process_name} (PID {conn.pid or 'unknown'}) keeps running\n")
+        message.append(f"{'Local':<10}", style="bold")
+        message.append(f"{conn.lip} port {conn.lp}\n")
+        message.append(f"{'Remote':<10}", style="bold")
+        message.append(f"{self.dns_resolver.resolve(conn.rip)} port {conn.rp}\n\n")
+        message.append("y", style="bold")
+        message.append("  close it    ")
+        message.append("n", style="bold")
+        message.append(" / Esc  cancel")
+
+        def on_answer(confirmed: Optional[bool]) -> None:
+            if not confirmed:
+                return
+            try:
+                close_connection(conn)
+            except ProcessControlError as exc:
+                logger.warning("%s", exc)
+                self.flash(str(exc), 6.0)
+                return
+            logger.info("Closed connection %r on user request", conn)
+            self.flash(f"Closed {conn.process_name} -> {conn.rip}:{conn.rp}", 5.0)
+
+        self.push_screen(ConfirmModal(message), on_answer)

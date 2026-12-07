@@ -692,3 +692,81 @@ def test_list_open_files(tmp_path):
             child.kill()
             child.wait()
         child.stdout.close()
+
+
+def test_close_connection_guards_and_command(monkeypatch):
+    import subprocess
+    import process_control
+    from process_control import ProcessControlError, close_connection
+
+    conn = make_conn(lip="2001:db8::1", lp=50000, rip="2001:db8::2", rp=443)
+    calls = []
+
+    def fake_run(command, **kwargs):
+        calls.append(command)
+        return subprocess.CompletedProcess(command, fake_run.rc, fake_run.out, fake_run.err)
+    fake_run.rc, fake_run.out, fake_run.err = 0, "ESTAB 0 0 [2001:db8::1]:50000 [2001:db8::2]:443\n", ""
+    monkeypatch.setattr(process_control.subprocess, "run", fake_run)
+
+    monkeypatch.setattr(process_control.platform, "system", lambda: "Darwin")
+    with pytest.raises(ProcessControlError, match="only supported on Linux"):
+        close_connection(conn)
+    monkeypatch.setattr(process_control.platform, "system", lambda: "Linux")
+
+    monkeypatch.setattr(process_control.os, "geteuid", lambda: 1000)
+    with pytest.raises(ProcessControlError, match="needs root"):
+        close_connection(conn)
+    monkeypatch.setattr(process_control.os, "geteuid", lambda: 0)
+
+    with pytest.raises(ProcessControlError, match="Only TCP"):
+        close_connection(make_conn(proto="udp"))
+    assert calls == []                      # nothing was executed so far
+
+    close_connection(conn)
+    assert calls == [['ss', '-K', '-H', '-t', '-n', 'src', '[2001:db8::1]', 'sport', '=', ':50000',
+                      'dst', '[2001:db8::2]', 'dport', '=', ':443']]
+    close_connection(make_conn())
+    assert calls[-1][5:] == ['src', '192.168.1.10', 'sport', '=', ':50000',
+                             'dst', '93.184.216.34', 'dport', '=', ':443']
+
+    fake_run.out = ""
+    with pytest.raises(ProcessControlError, match="Nothing was closed"):
+        close_connection(conn)
+    fake_run.rc, fake_run.err = 255, "RTNETLINK answers: Operation not supported\n"
+    with pytest.raises(ProcessControlError, match="Operation not supported"):
+        close_connection(conn)
+
+    def missing(*a, **k):
+        raise FileNotFoundError("ss")
+    monkeypatch.setattr(process_control.subprocess, "run", missing)
+    with pytest.raises(ProcessControlError, match="'ss' tool"):
+        close_connection(conn)
+
+
+@pytest.mark.skipif(__import__("os").geteuid() != 0 or __import__("platform").system() != "Linux",
+                    reason="needs root on Linux")
+def test_close_connection_for_real():
+    """As root: the kernel really aborts exactly the selected connection"""
+    import socket
+    from process_control import ProcessControlError, close_connection
+
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(2)
+    port = server.getsockname()[1]
+    victim = socket.create_connection(("127.0.0.1", port))
+    victim_peer, _ = server.accept()
+    bystander = socket.create_connection(("127.0.0.1", port))
+    bystander_peer, _ = server.accept()
+    try:
+        conn = make_conn(lip="127.0.0.1", lp=victim.getsockname()[1], rip="127.0.0.1", rp=port)
+        close_connection(conn)
+        with pytest.raises(OSError):
+            victim.send(b"x")
+        bystander.send(b"still alive")
+        assert bystander_peer.recv(32) == b"still alive"
+        with pytest.raises(ProcessControlError, match="Nothing was closed"):
+            close_connection(conn)
+    finally:
+        for sock in (victim, victim_peer, bystander, bystander_peer, server):
+            sock.close()

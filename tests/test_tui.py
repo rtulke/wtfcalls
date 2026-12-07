@@ -748,3 +748,66 @@ def test_grouped_view():
             assert "Grouped" not in app.status_display.text
             assert column(app, "program") == ["firefox", "firefox"]
     run(scenario())
+
+
+def test_close_single_connection_flow(monkeypatch):
+    import wtfcalls_tui
+    from process_control import ProcessControlError
+    from wtfcalls_tui import ConfirmModal
+
+    async def scenario():
+        closed = []
+        outcome = {"error": None}
+
+        def fake_close(conn):
+            if outcome["error"]:
+                raise ProcessControlError(outcome["error"])
+            closed.append((conn.process_name, conn.lp))
+        monkeypatch.setattr(wtfcalls_tui, "close_connection", fake_close)
+
+        app, collector, _ = make_app([FIREFOX, SSH])
+        async with app.run_test(size=(160, 30)) as pilot:
+            await settle(pilot)
+
+            # Cancel: nothing happens
+            await pilot.press("x")
+            await pilot.pause()
+            assert isinstance(app.screen, ConfirmModal)
+            assert "firefox (PID 10) keeps running" in app.screen.message.plain
+            assert "example.com port 443" in app.screen.message.plain
+            await pilot.press("x", "enter", "k", "n")
+            await pilot.pause()
+            await pilot.press("x", "escape")
+            await pilot.pause()
+            assert app.is_running and closed == []
+
+            # Confirm
+            await pilot.press("x", "y")
+            await pilot.pause()
+            assert closed == [("firefox", 50001)]
+            assert "Closed firefox -> 93.184.216.34:443" in app.status_display.text
+
+            # Failure is reported
+            outcome["error"] = "Closing a single connection needs root (run wtfcalls with sudo)"
+            await pilot.press("down", "x", "y")
+            await pilot.pause()
+            assert "needs root" in app.status_display.text and len(closed) == 1
+            outcome["error"] = None
+
+            # Already closed rows and summary rows are refused without asking
+            collector.specs = [FIREFOX]
+            await settle(pilot, 1)
+            await pilot.press("end", "x")
+            await pilot.pause()
+            assert not isinstance(app.screen, ConfirmModal)
+            assert "already closed" in app.status_display.text
+            await pilot.press("g", "home", "x")
+            await pilot.pause()
+            assert not isinstance(app.screen, ConfirmModal)
+            assert "Expand the process" in app.status_display.text
+
+            app.allow_kill = False
+            await pilot.press("x")
+            await pilot.pause()
+            assert "disabled" in app.status_display.text
+    run(scenario())

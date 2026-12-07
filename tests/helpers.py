@@ -12,6 +12,7 @@ class FakeCollector:
     def __init__(self, specs=()):
         self.specs = list(specs)
         self.error = None
+        self.last_listening = []
 
     def get_connections(self):
         if self.error:

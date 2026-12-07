@@ -7,6 +7,7 @@ Polls the collector, works out which connections are new or closed and runs
 the traffic and security monitors. poll() may run in a worker thread while
 view() is called from the UI thread.
 """
+import ipaddress
 import threading
 import time
 from typing import Callable, Dict, List, NamedTuple, Optional, Tuple
@@ -50,6 +51,7 @@ class ConnectionTracker:
         self.active_connections: Dict[Tuple, object] = {}
         self.new_connections: Dict[Tuple, float] = {}             # key -> first seen
         self.closed_connections: Dict[Tuple, Tuple[object, float]] = {}  # key -> (conn, closed at)
+        self.listening: List[dict] = []   # listening sockets seen by the last poll
 
         # While True, polls still run but their results are discarded (frozen display)
         self.paused = False
@@ -64,6 +66,7 @@ class ConnectionTracker:
         """
         with self._poll_lock:
             current = self.collector.get_connections()
+            listening = list(getattr(self.collector, 'last_listening', None) or [])
             now = time.time() if now is None else now
 
             with self._state_lock:
@@ -105,6 +108,7 @@ class ConnectionTracker:
                 if self.paused:
                     return []
                 self.active_connections = current
+                self.listening = listening
                 self.new_connections = new
                 self.closed_connections = closed
                 self._primed = True
@@ -118,10 +122,41 @@ class ConnectionTracker:
                 self.traffic_monitor.reset()
             with self._state_lock:
                 self.active_connections = {}
+                self.listening = []
                 self.new_connections = {}
                 self.closed_connections = {}
                 self._primed = False
                 self.paused = False
+
+    def listening_sockets(self) -> List[dict]:
+        """
+        Listening sockets with the number of current inbound connections on
+        each ('connections'), most exposed first.
+        """
+        with self._state_lock:
+            listening = list(self.listening)
+            active = self.active_connections
+
+        inbound = {}
+        for conn in active.values():
+            if conn.direction == 'in':
+                slot = (getattr(conn, 'proto', 'tcp'), conn.lp)
+                inbound[slot] = inbound.get(slot, 0) + 1
+
+        def exposure(entry: dict) -> str:
+            if entry['ip'] == '*':
+                return 'all'
+            try:
+                return 'local' if ipaddress.ip_address(entry['ip']).is_loopback else 'address'
+            except ValueError:
+                return 'address'
+
+        result = [dict(entry, exposure=exposure(entry),
+                       connections=inbound.get((entry['proto'], entry['port']), 0))
+                  for entry in listening]
+        order = {'all': 0, 'address': 1, 'local': 2}
+        result.sort(key=lambda e: (order[e['exposure']], e['port'], e['proto'], e['ip'], e['pid']))
+        return result
 
     def view(self, now: Optional[float] = None,
              conn_filter: Optional[ConnectionFilter] = None,

@@ -48,8 +48,11 @@ garbage line
 
 
 def test_parse_lsof_output():
-    conns, listening = parse_lsof_output(LSOF)
-    assert listening == {'tcp': {22}, 'udp': {5353}}
+    conns, listeners = parse_lsof_output(LSOF)
+    assert listeners == [
+        {'pid': 400, 'name': 'sshd', 'proto': 'tcp', 'ip': '*', 'port': 22},
+        {'pid': 300, 'name': 'mDNSRespo', 'proto': 'udp', 'ip': '*', 'port': 5353},
+    ]
     assert [(c['name'], c['lip'], c['lp'], c['rip'], c['rp']) for c in conns] == [
         ("Google Chrome", "192.168.1.156", 61974, "40.114.178.124", 443),
         ("Google Chrome", "2a02::1", 61726, "2a00:1450::2003", 443),
@@ -595,3 +598,64 @@ def test_describe_process():
     empty = describe_process(0)
     assert set(empty) == set(info) and all(v is None for v in empty.values())
     assert all(v is None for v in describe_process(2**22 + 12345).values())
+
+
+def test_collector_sees_real_sockets_and_their_direction():
+    """Real sockets of this test process: listener, inbound and outbound side"""
+    import os
+    import socket
+    from collector import EnhancedConnectionCollector
+
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server.bind(("127.0.0.1", 0))
+    server.listen(1)
+    port = server.getsockname()[1]
+    client = socket.create_connection(("127.0.0.1", port))
+    accepted, _ = server.accept()
+    try:
+        collector = EnhancedConnectionCollector({})
+        connections = collector.get_connections()
+        mine = [c for c in connections.values() if c.pid == os.getpid() and port in (c.lp, c.rp)]
+        by_local_port = {c.lp: c for c in mine}
+        client_port = client.getsockname()[1]
+
+        assert set(by_local_port) == {port, client_port}
+        assert by_local_port[port].direction == "in"            # accepted side
+        assert by_local_port[client_port].direction == "out"    # connecting side
+        assert all(c.proto == "tcp" and c.lip == "127.0.0.1" and c.rip == "127.0.0.1" for c in mine)
+        assert all(c.process_name and c.process_name != "<Unknown>" for c in mine)
+
+        listeners = [e for e in collector.last_listening if e['port'] == port]
+        assert [(e['proto'], e['ip'], e['pid']) for e in listeners] == [("tcp", "127.0.0.1", os.getpid())]
+
+        tracker = ConnectionTracker({}, collector=collector, traffic_monitor=FakeTraffic(),
+                                    security_monitor=SecurityMonitor(quiet=True))
+        tracker.poll()
+        entry = next(e for e in tracker.listening_sockets() if e['port'] == port)
+        assert entry['exposure'] == 'local' and entry['connections'] == 1
+    finally:
+        for sock in (accepted, client, server):
+            sock.close()
+
+
+def test_listening_sockets_order_and_counts():
+    collector = FakeCollector([dict(pid=5, name="sshd", lp=22, rp=50000, direction="in"),
+                               dict(pid=5, name="sshd", lp=22, rp=50001, direction="in"),
+                               dict(pid=9, name="awget", lp=40000, rp=22, direction="out")])
+    collector.last_listening = [
+        {'pid': 7, 'name': 'cupsd', 'proto': 'tcp', 'ip': '127.0.0.1', 'port': 631},
+        {'pid': 8, 'name': 'app', 'proto': 'tcp', 'ip': '192.168.1.10', 'port': 8000},
+        {'pid': 5, 'name': 'sshd', 'proto': 'tcp', 'ip': '*', 'port': 22},
+        {'pid': 6, 'name': 'avahi', 'proto': 'udp', 'ip': '*', 'port': 5353},
+        {'pid': 4, 'name': 'local6', 'proto': 'tcp', 'ip': '::1', 'port': 25},
+    ]
+    tracker = ConnectionTracker({}, collector=collector, traffic_monitor=FakeTraffic(),
+                                security_monitor=SecurityMonitor(quiet=True))
+    assert tracker.listening_sockets() == []
+    tracker.poll()
+    entries = tracker.listening_sockets()
+    assert [(e['name'], e['exposure'], e['connections']) for e in entries] == [
+        ("sshd", "all", 2), ("avahi", "all", 0), ("app", "address", 0),
+        ("local6", "local", 0), ("cupsd", "local", 0)]
+    tracker.reset()
+    assert tracker.listening_sockets() == []

@@ -4,8 +4,6 @@
 
 ![Demo](/demo/wtfcalls.gif)
 
-The recording shows synthetic connections (`demo/demo_app.py`); regenerate it with `vhs demo/demo.tape`.
-
 
 ## Features
 
@@ -94,6 +92,7 @@ work without activating it first. Run it as root to see the connections of all u
 | `t` | Switch the traffic columns between totals and bytes per second |
 | `e` | Export the connections currently shown to `wtfcalls-export-<time>.json` |
 | `a` | Alert history: every flagged connection with time, rules, process (user, executable, command line, parent), traffic and whether it is still open; `Enter` shows one in full |
+| `l` | Listening ports: which process accepts connections on which port, and from where it is reachable |
 | `PgUp` / `PgDn` | Move 10 rows |
 | `Home` / `End` | First / last row |
 | `k` | Terminate the process of the selected connection: asks first, then `y` = SIGTERM, `K` = SIGKILL |

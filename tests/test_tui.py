@@ -558,3 +558,45 @@ def test_alert_history_screen():
             assert not isinstance(app.screen, AlertsScreen)
             assert "Alerts: 3" in app.status_display.text
     run(scenario())
+
+
+def test_listening_ports_screen():
+    from wtfcalls_tui import ListeningScreen
+
+    async def scenario():
+        app, collector, _ = make_app([FIREFOX, dict(pid=5, name="sshd", lp=22, rip="192.168.1.50",
+                                                    rp=61000, direction="in")])
+        collector.last_listening = [
+            {'pid': 7, 'name': 'cupsd', 'proto': 'tcp', 'ip': '127.0.0.1', 'port': 631},
+            {'pid': 5, 'name': 'sshd', 'proto': 'tcp', 'ip': '*', 'port': 22},
+            {'pid': 0, 'name': '<Unknown>', 'proto': 'udp', 'ip': '*', 'port': 68},
+        ]
+        async with app.run_test(size=(160, 30)) as pilot:
+            await settle(pilot)
+            await pilot.press("l")
+            await pilot.pause()
+            assert isinstance(app.screen, ListeningScreen)
+            table = app.screen.query_one("#listen_table")
+            rows = [[str(c) for c in table.get_row_at(i)] for i in range(table.row_count)]
+            assert rows == [
+                ["TCP", "* (any)", "22", "5", "sshd", "all interfaces", "1"],
+                ["UDP", "* (any)", "68", "-", "<Unknown>", "all interfaces", "-"],
+                ["TCP", "127.0.0.1", "631", "7", "cupsd", "this machine only", "-"],
+            ]
+            assert "3 sockets, 2 reachable on all interfaces" in \
+                str(app.screen.query_one("#listen_title").renderable)
+
+            # Live: a listener goes away
+            collector.last_listening = collector.last_listening[:2]
+            await settle(pilot, 1)
+            app.screen.refresh_listening()
+            await pilot.pause()
+            assert table.row_count == 2
+
+            await pilot.press("enter", "k", "a", "/")      # no other dialog on top, nothing killed
+            await pilot.pause()
+            assert isinstance(app.screen, ListeningScreen)
+            await pilot.press("escape")
+            await pilot.pause()
+            assert app.is_running and not isinstance(app.screen, ListeningScreen)
+    run(scenario())

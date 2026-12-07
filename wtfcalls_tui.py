@@ -791,6 +791,99 @@ class AlertsScreen(ModalScreen):
         self.dismiss(None)
 
 
+LISTEN_COLUMNS = (
+    ("proto", "Proto", 5),
+    ("address", "Address", 39),
+    ("port", "Port", 5),
+    ("pid", "PID", 7),
+    ("program", "Program", 24),
+    ("exposure", "Reachable from", 20),
+    ("conns", "Inbound", 7),
+)
+EXPOSURE_TEXT = {
+    'all': ("all interfaces", "yellow"),
+    'address': ("this address only", ""),
+    'local': ("this machine only", "dim"),
+}
+
+
+class ListeningScreen(ModalScreen):
+    """Sockets this machine accepts connections on, most exposed first"""
+
+    CSS = """
+    ListeningScreen {
+        align: center middle;
+    }
+
+    #listen_dialog {
+        width: 100%;
+        height: 100%;
+        border: solid $accent;
+        background: $surface;
+    }
+
+    #listen_title {
+        padding: 0 1;
+        text-style: bold;
+    }
+
+    #listen_table {
+        height: 1fr;
+    }
+    """
+
+    BINDINGS = [
+        Binding("escape", "close", "Close"),
+        Binding("l", "close", "Close", show=False),
+        Binding("q", "close", "Close", show=False),
+    ]
+
+    def __init__(self, get_listening):
+        super().__init__()
+        self.get_listening = get_listening   # () -> tracker.listening_sockets()
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="listen_dialog"):
+            yield Static(Text("Listening ports"), id="listen_title")
+            yield KeyedTable(id="listen_table")
+
+    def on_mount(self) -> None:
+        table = self.query_one("#listen_table", KeyedTable)
+        table.set_columns(LISTEN_COLUMNS)
+        table.focus()
+        self.refresh_listening()
+        self.set_interval(1.0, self.refresh_listening)
+
+    def refresh_listening(self) -> None:
+        entries = self.get_listening()
+        rows = []
+        for entry in entries:
+            label, style = EXPOSURE_TEXT[entry['exposure']]
+            rows.append((
+                repr((entry['proto'], entry['ip'], entry['port'], entry['pid'])),
+                (
+                    Text(entry['proto'].upper()),
+                    Text("* (any)" if entry['ip'] == '*' else fit(entry['ip'], 39)),
+                    Text(str(entry['port'])),
+                    Text(str(entry['pid']) if entry['pid'] else "-"),
+                    Text(fit(entry['name'] or "", 24)),
+                    Text(label, style=style),
+                    Text(str(entry['connections']) if entry['connections'] else "-"),
+                )))
+        self.query_one("#listen_table", KeyedTable).update_rows(rows)
+
+        exposed = sum(1 for entry in entries if entry['exposure'] == 'all')
+        self.query_one("#listen_title", Static).update(Text(
+            f"Listening ports: {len(entries)} sockets, {exposed} reachable on all interfaces"
+            "   (Esc = close)"))
+
+    def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
+        event.stop()
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+
 class DebugDisplay(Static):
     """Shows the most recent debug messages (--debug)"""
 
@@ -865,6 +958,7 @@ class WTFCallsApp(App):
         Binding("e", "export", "Export"),
         Binding("k", "kill_process", "Kill"),
         Binding("a", "show_alerts", "Alerts"),
+        Binding("l", "show_listening", "Listening"),
     ]
 
     def __init__(self, config: dict, tracker: Optional[ConnectionTracker] = None,
@@ -1190,3 +1284,9 @@ class WTFCallsApp(App):
         if len(self.screen_stack) > 1:
             return
         self.push_screen(AlertsScreen(self._alert_history, self.dns_resolver.resolve))
+
+    def action_show_listening(self) -> None:
+        """Open the list of listening ports"""
+        if len(self.screen_stack) > 1:
+            return
+        self.push_screen(ListeningScreen(self.tracker.listening_sockets))

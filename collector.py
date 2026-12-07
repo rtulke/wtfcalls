@@ -32,12 +32,13 @@ def parse_lsof_output(output: str) -> Tuple[List[dict], Dict[str, Set[int]]]:
     """
     Parse `lsof -i -n -P` output.
 
-    Returns (connections, listening) where connections is a list of dicts
-    (pid, name, proto, lip, lp, rip, rp) and listening maps 'tcp'/'udp' to the
-    set of local ports this host accepts connections on.
+    Returns (connections, listeners): connections is a list of dicts
+    (pid, name, proto, lip, lp, rip, rp); listeners is a list of dicts
+    (pid, name, proto, ip, port) for listening TCP and bound UDP sockets,
+    with ip "*" meaning all interfaces.
     """
     conns: List[dict] = []
-    listening: Dict[str, Set[int]] = {'tcp': set(), 'udp': set()}
+    listeners: List[dict] = []
 
     for line in output.splitlines():
         parts = line.split()
@@ -59,9 +60,11 @@ def parse_lsof_output(output: str) -> Tuple[List[dict], Dict[str, Set[int]]]:
             # Unconnected socket: listening TCP socket or bound UDP socket
             if proto == 'udp' or 'LISTEN' in state:
                 try:
-                    listening[proto].add(int(name_field.rsplit(':', 1)[1]))
-                except (IndexError, ValueError):
-                    pass
+                    host, port = name_field.rsplit(':', 1)
+                    listeners.append({'pid': pid, 'name': command, 'proto': proto,
+                                      'ip': normalize_ip(host), 'port': int(port)})
+                except ValueError:
+                    pass   # e.g. "*:*"
             continue
 
         local, remote = name_field.split('->', 1)
@@ -74,7 +77,7 @@ def parse_lsof_output(output: str) -> Tuple[List[dict], Dict[str, Set[int]]]:
         conns.append({'pid': pid, 'name': command, 'proto': proto,
                       'lip': lip, 'lp': lp, 'rip': rip, 'rp': rp})
 
-    return conns, listening
+    return conns, listeners
 
 
 class ConnectionCollector:
@@ -88,6 +91,9 @@ class ConnectionCollector:
         self._is_macos = platform.system() == 'Darwin'
         self._name_cache: Dict[int, str] = {}
         self._seen_pids: Set[int] = set()
+        # Listening TCP / bound UDP sockets found by the last get_connections():
+        # dicts with pid, name, proto, ip ("*" = all interfaces), port
+        self.last_listening: List[dict] = []
 
     def get_connections(self) -> Dict[Tuple, Connection]:
         """Get all current connections that have a remote endpoint"""
@@ -122,14 +128,28 @@ class ConnectionCollector:
         # Local ports this host accepts connections on, per protocol.
         # A connection whose local port is one of them is inbound.
         listening: Dict[str, Set[int]] = {'tcp': set(), 'udp': set()}
+        listeners = {}
         for c in raw:
             if not c.laddr:
                 continue
             if c.type == socket.SOCK_STREAM:
-                if c.status == psutil.CONN_LISTEN:
-                    listening['tcp'].add(c.laddr.port)
+                if c.status != psutil.CONN_LISTEN:
+                    continue
+                proto = 'tcp'
             elif not c.raddr:
-                listening['udp'].add(c.laddr.port)
+                proto = 'udp'
+            else:
+                continue
+            listening[proto].add(c.laddr.port)
+            pid = c.pid or 0
+            ip = normalize_ip(c.laddr.ip)
+            if ip in ('0.0.0.0', '::'):
+                ip = '*'
+            # One entry per socket address and process (forked workers share sockets)
+            listeners[(proto, ip, c.laddr.port, pid)] = {
+                'pid': pid, 'name': self._get_process_name(pid),
+                'proto': proto, 'ip': ip, 'port': c.laddr.port}
+        self.last_listening = list(listeners.values())
 
         connections = {}
         for c in raw:
@@ -162,9 +182,19 @@ class ConnectionCollector:
             result = subprocess.run(cmd, capture_output=True, text=True, timeout=15, errors='replace')
         except (OSError, subprocess.SubprocessError) as exc:
             logger.warning("lsof fallback failed: %s", exc)
+            self.last_listening = []
             return {}
 
-        parsed, listening = parse_lsof_output(result.stdout)
+        parsed, found = parse_lsof_output(result.stdout)
+        listening: Dict[str, Set[int]] = {'tcp': set(), 'udp': set()}
+        listeners = {}
+        for item in found:
+            listening[item['proto']].add(item['port'])
+            ip = '*' if item['ip'] in ('0.0.0.0', '::') else item['ip']
+            name = self._get_process_name(item['pid'])
+            listeners[(item['proto'], ip, item['port'], item['pid'])] = dict(
+                item, ip=ip, name=item['name'] if name == UNKNOWN_PROCESS else name)
+        self.last_listening = list(listeners.values())
 
         connections = {}
         for item in parsed:

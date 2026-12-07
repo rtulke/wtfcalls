@@ -253,7 +253,7 @@ class ThreatIntelligence:
         """Check if process is a known browser or HTTP client"""
         browsers = {'chrome', 'firefox', 'safari', 'opera', 'edge', 'brave', 'vivaldi', 
                     'wget', 'curl', 'httpie', 'requests', 'http', 'browser',
-                    'google', 'claude', 'chatgpt', 'code'}
+                    'google', 'chatgpt', 'code'}
         
         process_lower = process_name.lower()
         

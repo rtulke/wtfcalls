@@ -95,6 +95,7 @@ work without activating it first. Run it as root to see the connections of all u
 | `l` | Listening ports: which process accepts connections on which port, and from where it is reachable |
 | `PgUp` / `PgDn` | Move 10 rows |
 | `Home` / `End` | First / last row |
+| `o` | Open files of the selected connection's process |
 | `k` | Terminate the process of the selected connection: asks first, then `y` = SIGTERM, `K` = SIGKILL |
 | `Space` | Freeze / unfreeze the display |
 | `r` | Refresh now (also unfreezes) |

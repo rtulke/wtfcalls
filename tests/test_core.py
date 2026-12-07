@@ -659,3 +659,32 @@ def test_listening_sockets_order_and_counts():
         ("local6", "local", 0), ("cupsd", "local", 0)]
     tracker.reset()
     assert tracker.listening_sockets() == []
+
+
+def test_list_open_files(tmp_path):
+    import os
+    import subprocess
+    import sys
+    from process_control import ProcessControlError, list_open_files, resolve_target
+
+    child = subprocess.Popen(
+        [sys.executable, "-c",
+         "import sys, time; f = open(sys.argv[1], 'w'); print('ready', flush=True); time.sleep(120)",
+         str(tmp_path / "held.txt")], stdout=subprocess.PIPE)
+    try:
+        assert child.stdout.readline().strip() == b"ready"
+        target = resolve_target(child.pid)
+        files = list_open_files(target)
+        held = [f for f in files if f['path'] == str(tmp_path / "held.txt")]
+        assert len(held) == 1 and set(held[0]) == {'path', 'fd', 'mode'}
+        assert [f['path'] for f in files] == sorted(f['path'] for f in files)
+
+        child.kill()
+        child.wait()
+        with pytest.raises(ProcessControlError, match="already exited"):
+            list_open_files(target)
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+        child.stdout.close()

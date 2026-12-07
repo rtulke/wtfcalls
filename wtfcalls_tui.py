@@ -23,7 +23,7 @@ from textual.widgets.option_list import Option
 from dns_resolver import DNSResolver
 from filters import ConnectionFilter, security_label
 from process_control import (ProcessControlError, ProcessTarget, describe_process,
-                             resolve_target, signal_target)
+                             list_open_files, resolve_target, signal_target)
 from tracker import STATUS_CLOSED, STATUS_NEW, ConnectionTracker
 from utils import ExportError, export_connections
 
@@ -791,6 +791,89 @@ class AlertsScreen(ModalScreen):
         self.dismiss(None)
 
 
+FILE_COLUMNS = (
+    ("fd", "FD", 5),
+    ("mode", "Mode", 5),
+    ("path", "Path", None),
+)
+
+
+class OpenFilesScreen(ModalScreen):
+    """Regular files a process has open (snapshot; r reloads)"""
+
+    CSS = """
+    OpenFilesScreen {
+        align: center middle;
+    }
+
+    #files_dialog {
+        width: 100%;
+        height: 100%;
+        border: solid $accent;
+        background: $surface;
+    }
+
+    #files_title {
+        padding: 0 1;
+        text-style: bold;
+    }
+
+    #files_table {
+        height: 1fr;
+    }
+    """
+
+    BINDINGS = [
+        Binding("escape", "close", "Close"),
+        Binding("o", "close", "Close", show=False),
+        Binding("q", "close", "Close", show=False),
+        Binding("r", "reload", "Reload"),
+    ]
+
+    def __init__(self, target: ProcessTarget, files: list):
+        super().__init__()
+        self.target = target
+        self.files = files
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="files_dialog"):
+            yield Static(Text("Open files"), id="files_title")
+            yield KeyedTable(id="files_table")
+
+    def on_mount(self) -> None:
+        table = self.query_one("#files_table", KeyedTable)
+        table.set_columns(FILE_COLUMNS)
+        table.focus()
+        self.show_files()
+
+    def show_files(self, note: str = "") -> None:
+        rows = [(f"{index}", (
+            Text(str(item['fd']) if item['fd'] is not None else "-"),
+            Text(item['mode'] or "-"),
+            Text(item['path']),
+        )) for index, item in enumerate(self.files)]
+        self.query_one("#files_table", KeyedTable).update_rows(rows)
+        title = (f"Open files of {self.target.describe()}, user {self.target.username}: "
+                 f"{len(self.files)}   (r = reload, Esc = close)")
+        if note:
+            title += f"   {note}"
+        self.query_one("#files_title", Static).update(Text(title))
+
+    def action_reload(self) -> None:
+        try:
+            self.files = list_open_files(self.target)
+        except ProcessControlError as exc:
+            self.show_files(str(exc))
+            return
+        self.show_files()
+
+    def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
+        event.stop()
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+
 LISTEN_COLUMNS = (
     ("proto", "Proto", 5),
     ("address", "Address", 39),
@@ -959,6 +1042,7 @@ class WTFCallsApp(App):
         Binding("k", "kill_process", "Kill"),
         Binding("a", "show_alerts", "Alerts"),
         Binding("l", "show_listening", "Listening"),
+        Binding("o", "show_open_files", "Files"),
     ]
 
     def __init__(self, config: dict, tracker: Optional[ConnectionTracker] = None,
@@ -977,7 +1061,8 @@ class WTFCallsApp(App):
         self.frozen = False
         self.frozen_timestamp: Optional[float] = None
         self.current_search_filter = ""
-        # False when the connections are not real (demo): PIDs must not be signalled
+        # False when the connections are not real (demo): the PIDs must not be
+        # signalled or inspected
         self.allow_kill = allow_kill
 
         self._poll_lock = asyncio.Lock()
@@ -1245,23 +1330,44 @@ class WTFCallsApp(App):
         self.push_screen(DetailModal(row.conn, row.status,
                                      self.dns_resolver.resolve(row.conn.rip), info))
 
-    def action_kill_process(self) -> None:
-        """Ask for confirmation, then signal the process of the selected connection"""
+    def _selected_process(self, what: str, for_signal: bool = True):
+        """(connection, verified process) of the row under the cursor, or None after
+        telling the user why not"""
         if len(self.screen_stack) > 1 or not self.connection_table:
-            return
+            return None
         if not self.allow_kill:
-            self.flash("Kill is disabled in this mode", 3.0)
-            return
+            self.flash(f"{what} is disabled in this mode", 3.0)
+            return None
         row = self._rows.get(self.connection_table.cursor_key() or "")
         if row is None:
             self.flash("No connection selected")
-            return
-        conn = row.conn
+            return None
         try:
-            target = resolve_target(conn.pid, getattr(conn, 'first_seen', None))
+            return row.conn, resolve_target(row.conn.pid, getattr(row.conn, 'first_seen', None),
+                                            for_signal=for_signal)
+        except ProcessControlError as exc:
+            self.flash(str(exc), 5.0)
+            return None
+
+    def action_show_open_files(self) -> None:
+        """List the files the process of the selected connection has open"""
+        selected = self._selected_process("Open files", for_signal=False)
+        if selected is None:
+            return
+        _, target = selected
+        try:
+            files = list_open_files(target)
         except ProcessControlError as exc:
             self.flash(str(exc), 5.0)
             return
+        self.push_screen(OpenFilesScreen(target, files))
+
+    def action_kill_process(self) -> None:
+        """Ask for confirmation, then signal the process of the selected connection"""
+        selected = self._selected_process("Kill")
+        if selected is None:
+            return
+        conn, target = selected
 
         count = sum(1 for other in self._rows.values() if other.conn.pid == conn.pid)
 

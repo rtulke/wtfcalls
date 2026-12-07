@@ -67,17 +67,18 @@ def describe_process(pid: int) -> dict:
     return info
 
 
-def resolve_target(pid: int, connection_first_seen: Optional[float] = None) -> ProcessTarget:
+def resolve_target(pid: int, connection_first_seen: Optional[float] = None,
+                   for_signal: bool = True) -> ProcessTarget:
     """
     Look up the process that owns a connection. Raises ProcessControlError if
-    it is unknown, gone, protected, or evidently a different process than the
-    one that opened the connection.
+    it is unknown, gone, evidently a different process than the one that
+    opened the connection, or (with for_signal) protected from being signalled.
     """
     if not pid or pid <= 0:
         raise ProcessControlError("The owning process is unknown (run as root to see all processes)")
-    if pid == 1:
+    if for_signal and pid == 1:
         raise ProcessControlError("Refusing to signal PID 1 (init)")
-    if pid == os.getpid():
+    if for_signal and pid == os.getpid():
         raise ProcessControlError("Refusing to signal wtfcalls itself (use q to quit)")
 
     try:
@@ -100,6 +101,31 @@ def resolve_target(pid: int, connection_first_seen: Optional[float] = None) -> P
             f"PID {pid} now belongs to a different, newer process ({name}); not signalling it")
 
     return ProcessTarget(process, name, username)
+
+
+def list_open_files(target: ProcessTarget) -> list:
+    """
+    Regular files the process currently has open, sorted by path:
+    dicts with path, fd and mode (fd/mode are None where the platform does
+    not report them). Raises ProcessControlError if they cannot be read.
+    """
+    try:
+        if not target.process.is_running():
+            raise psutil.NoSuchProcess(target.pid)
+        files = target.process.open_files()
+    except psutil.NoSuchProcess:
+        raise ProcessControlError(f"{target.describe()} has already exited") from None
+    except (psutil.AccessDenied, PermissionError):
+        raise ProcessControlError(
+            f"No permission to list the files of {target.describe()} owned by {target.username} "
+            "(run wtfcalls as root)") from None
+    except OSError as exc:
+        raise ProcessControlError(f"Listing files of {target.describe()} failed: {exc.strerror or exc}") from None
+
+    result = [{'path': f.path, 'fd': getattr(f, 'fd', None), 'mode': getattr(f, 'mode', None)}
+              for f in files]
+    result.sort(key=lambda item: (item['path'], item['fd'] if item['fd'] is not None else -1))
+    return result
 
 
 def signal_target(target: ProcessTarget, force: bool = False) -> str:

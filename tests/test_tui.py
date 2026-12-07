@@ -600,3 +600,64 @@ def test_listening_ports_screen():
             await pilot.pause()
             assert app.is_running and not isinstance(app.screen, ListeningScreen)
     run(scenario())
+
+
+def test_open_files_screen(tmp_path):
+    import os
+    from wtfcalls_tui import OpenFilesScreen
+
+    async def scenario():
+        first = open(tmp_path / "evidence-one.log", "w")
+        specs = [dict(pid=os.getpid(), name="aaa-me", lp=50001, rp=443),
+                 dict(pid=0, name="<Unknown>", lp=50002, rp=443)]
+        app, _, _ = make_app(specs)
+        try:
+            async with app.run_test(size=(160, 30)) as pilot:
+                await settle(pilot)
+
+                def paths():
+                    table = app.screen.query_one("#files_table")
+                    return [str(table.get_row_at(i)[2]) for i in range(table.row_count)]
+
+                await pilot.press("o")                       # row without PID
+                await pilot.pause()
+                assert not isinstance(app.screen, OpenFilesScreen)
+                assert "owning process is unknown" in app.status_display.text
+
+                await pilot.press("down", "o")
+                await pilot.pause()
+                assert isinstance(app.screen, OpenFilesScreen)
+                assert str(tmp_path / "evidence-one.log") in paths()
+                title = str(app.screen.query_one("#files_title").renderable)
+                assert f"(PID {os.getpid()})" in title and "r = reload" in title
+
+                # r reloads the snapshot
+                second = open(tmp_path / "evidence-two.log", "w")
+                try:
+                    assert str(tmp_path / "evidence-two.log") not in paths()
+                    await pilot.press("r")
+                    await pilot.pause()
+                    assert str(tmp_path / "evidence-two.log") in paths()
+                    assert paths() == sorted(paths())
+                finally:
+                    second.close()
+
+                await pilot.press("k", "enter", "a")         # nothing else opens on top
+                await pilot.pause()
+                assert isinstance(app.screen, OpenFilesScreen)
+                await pilot.press("escape")
+                await pilot.pause()
+                assert app.is_running and not isinstance(app.screen, OpenFilesScreen)
+
+                # Listing our own files is fine, signalling ourselves is not
+                await pilot.press("k")
+                await pilot.pause()
+                assert "Refusing to signal wtfcalls itself" in app.status_display.text
+
+                app.allow_kill = False                       # demo mode
+                await pilot.press("o")
+                await pilot.pause()
+                assert "Open files is disabled" in app.status_display.text
+        finally:
+            first.close()
+    run(scenario())

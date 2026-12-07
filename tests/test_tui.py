@@ -417,3 +417,56 @@ def test_kill_process_flow():
                     proc.kill()
                 proc.wait()
     run(scenario())
+
+
+def test_keyboard_navigation_over_many_pages():
+    async def scenario():
+        specs = [dict(pid=100 + i, name=f"proc{i:03d}", lp=40000 + i, rp=443) for i in range(100)]
+        app, _, _ = make_app(specs)
+        async with app.run_test(size=(140, 30)) as pilot:
+            await settle(pilot)
+            table = app.connection_table
+            visible = table.size.height - 1          # minus header
+
+            def cursor_visible():
+                return table.scroll_y <= table.cursor_row < table.scroll_y + visible
+
+            assert table.cursor_row == 0
+            await pilot.press("pagedown")
+            await pilot.pause()
+            assert table.cursor_row == 10
+            await pilot.press("pagedown", "pagedown", "pagedown")
+            await pilot.pause()
+            assert table.cursor_row == 40 and table.scroll_y > 0 and cursor_visible()
+            await pilot.press("pageup")
+            await pilot.pause()
+            assert table.cursor_row == 30 and cursor_visible()
+
+            await pilot.press("end")
+            await pilot.pause()
+            assert table.cursor_row == 99 and cursor_visible()
+            assert column(app, "program")[table.cursor_row] == "proc099"
+            await pilot.press("pagedown", "down")           # already at the end: stays
+            await pilot.pause()
+            assert table.cursor_row == 99
+
+            await pilot.press("home")
+            await pilot.pause()
+            assert table.cursor_row == 0 and table.scroll_y == 0
+            await pilot.press("pageup", "up")
+            await pilot.pause()
+            assert table.cursor_row == 0
+
+            # Line by line all the way to the bottom: the view follows the cursor
+            for step in range(1, 100):
+                await pilot.press("down")
+                if step % 20 == 0:
+                    await pilot.pause()
+                    assert table.cursor_row == step and cursor_visible()
+            await pilot.pause()
+            assert table.cursor_row == 99 and cursor_visible()
+
+            # The position survives the periodic refresh
+            await settle(pilot, 2)
+            assert table.cursor_row == 99 and cursor_visible()
+    run(scenario())

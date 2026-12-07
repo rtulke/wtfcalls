@@ -440,33 +440,48 @@ class KillModal(ModalScreen):
         self.dismiss(None)
 
 
-class ConnectionTable(DataTable):
-    """Connection list that keeps cursor and scroll position across updates"""
+class KeyedTable(DataTable):
+    """
+    Row-cursor table whose rows are identified by keys. update_rows() changes
+    as little as possible and keeps cursor and scroll position.
+
+    Navigation: Up/Down one row, PgUp/PgDn PAGE_STEP rows, Home/End first/last row.
+    """
+
+    PAGE_STEP = 10
+
+    BINDINGS = [
+        Binding("pageup", "move_rows(-1)", "Page up", show=False),
+        Binding("pagedown", "move_rows(1)", "Page down", show=False),
+        Binding("home", "jump('first')", "First row", show=False),
+        Binding("end", "jump('last')", "Last row", show=False),
+        Binding("ctrl+home", "jump('first')", "First row", show=False),
+        Binding("ctrl+end", "jump('last')", "Last row", show=False),
+    ]
 
     def __init__(self, **kwargs):
         super().__init__(cursor_type="row", zebra_stripes=True, show_header=True, **kwargs)
-        self._widths: Optional[Tuple[int, int]] = None
-        self._column_layout = None
+        self._column_keys: Tuple[str, ...] = ()
         self._keys: List[str] = []
         self._signatures: dict = {}
 
-    def set_layout(self, local: int, remote: int, rates: bool = False) -> bool:
-        """(Re)create the columns for the given address column widths and
-        traffic mode (totals or bytes/second).
-        Returns True if the table was rebuilt and needs its rows again."""
-        if self._column_layout == (local, remote, rates):
-            return False
-        self._column_layout = (local, remote, rates)
-        self._widths = (local, remote)
+    def set_columns(self, columns) -> None:
+        """Replace all columns: iterable of (key, label, width or None for auto)"""
         self.clear(columns=True)
         self._keys = []
         self._signatures = {}
-        flexible = {"local": local, "remote": remote}
-        for key, label, width in COLUMNS:
-            if rates and key in ("in", "out"):
-                label += "/s"
-            self.add_column(label, width=width if width is not None else flexible[key], key=key)
-        return True
+        self._column_keys = tuple(key for key, _, _ in columns)
+        for key, label, width in columns:
+            self.add_column(label, width=width, key=key)
+
+    def action_move_rows(self, pages: int) -> None:
+        if self.row_count:
+            target = self.cursor_row + pages * self.PAGE_STEP
+            self.move_cursor(row=max(0, min(self.row_count - 1, target)))
+
+    def action_jump(self, where: str) -> None:
+        if self.row_count:
+            self.move_cursor(row=0 if where == "first" else self.row_count - 1)
 
     def cursor_key(self) -> Optional[str]:
         if not self._keys:
@@ -476,7 +491,7 @@ class ConnectionTable(DataTable):
 
     def update_rows(self, rows: List[Tuple[str, Tuple[Text, ...]]]) -> None:
         """Show exactly these rows (key, cells), changing as little as possible"""
-        if self._widths is None:
+        if not self._column_keys:
             return
         keys = [key for key, _ in rows]
         signatures = {key: tuple((cell.plain, str(cell.style)) for cell in cells)
@@ -489,7 +504,7 @@ class ConnectionTable(DataTable):
                 new = signatures[key]
                 if old == new:
                     continue
-                for column, cell, old_sig, new_sig in zip(COLUMN_KEYS, cells, old, new):
+                for column, cell, old_sig, new_sig in zip(self._column_keys, cells, old, new):
                     if old_sig != new_sig:
                         self.update_cell(key, column, cell)
             self._signatures = signatures
@@ -522,6 +537,32 @@ class ConnectionTable(DataTable):
         restore_scroll()
         # Again once the new virtual size is known, so the offset is not clamped away
         self.call_after_refresh(restore_scroll)
+
+
+class ConnectionTable(KeyedTable):
+    """The main connection list"""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self._widths: Optional[Tuple[int, int]] = None
+        self._column_layout = None
+
+    def set_layout(self, local: int, remote: int, rates: bool = False) -> bool:
+        """(Re)create the columns for the given address column widths and
+        traffic mode (totals or bytes/second).
+        Returns True if the table was rebuilt and needs its rows again."""
+        if self._column_layout == (local, remote, rates):
+            return False
+        self._column_layout = (local, remote, rates)
+        self._widths = (local, remote)
+        flexible = {"local": local, "remote": remote}
+        self.set_columns([
+            (key,
+             label + "/s" if rates and key in ("in", "out") else label,
+             width if width is not None else flexible[key])
+            for key, label, width in COLUMNS
+        ])
+        return True
 
 
 class DebugDisplay(Static):

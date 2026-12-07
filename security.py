@@ -363,17 +363,25 @@ class ThreatIntelligence:
 
 class SecurityMonitor:
     """
-    Monitors connections for security issues and provides alerting
+    Monitors connections for security issues and keeps the alert history.
+
+    One alert is raised when a connection is first flagged. While the
+    connection stays flagged the alert is kept up to date (last seen, traffic,
+    escalation); when the connection closes or is no longer flagged the alert
+    is marked as ended and stays in the history.
     """
-    # A connection that stays suspicious is re-alerted after this many seconds
-    REALERT_SECONDS = 300
     MAX_ALERT_HISTORY = 10000
 
-    def __init__(self, config_path: str = None, quiet: bool = False):
+    def __init__(self, config_path: str = None, quiet: bool = False, process_inspector=None):
         self.threat_intel = ThreatIntelligence(config_path)
         self.alert_history = []
-        self._alerted = {}  # connection key -> timestamp of last alert
+        self._open_alerts = {}  # connection key -> alert of a currently flagged connection
+        self._next_id = 1
         self.quiet = quiet  # Control console logging
+        if process_inspector is None:
+            from process_control import describe_process
+            process_inspector = describe_process
+        self.process_inspector = process_inspector
 
         self._setup_logging()
 
@@ -402,6 +410,68 @@ class SecurityMonitor:
             console_handler.setFormatter(logging.Formatter('[%(levelname)s] %(message)s'))
             logger.addHandler(console_handler)
 
+    @staticmethod
+    def _rules_of(conn) -> List[dict]:
+        rules = (getattr(conn, 'context', None) or {}).get('rules') or []
+        return [{'name': name, 'description': description, 'threat_level': level}
+                for name, description, level in rules]
+
+    def _new_alert(self, conn, now: float) -> dict:
+        key = getattr(conn, 'key', None)
+        rules = self._rules_of(conn)
+        rule_names = ", ".join(rule['name'] for rule in rules) or conn.notes
+        alert = {
+            'id': self._next_id,
+            'timestamp': now,
+            'level': 'warning' if conn.threat_level == 1 else 'critical',
+            'message': (f"Suspicious connection: {conn.process_name}[{conn.pid}] -> "
+                        f"{conn.rip}:{conn.rp} ({rule_names})"),
+            'details': {
+                'process': conn.process_name,
+                'pid': conn.pid,
+                'protocol': getattr(conn, 'proto', 'tcp'),
+                'direction': conn.direction,
+                'remote_ip': conn.rip,
+                'remote_port': conn.rp,
+                'local_ip': conn.lip,
+                'local_port': conn.lp,
+                'threat_level': conn.threat_level,
+                'rules': rules,
+                'notes': conn.notes,
+                'connection_key': list(key) if key is not None else None,
+                # Who is behind it, captured while the process still exists
+                'process_info': self.process_inspector(conn.pid),
+                'state': 'active',          # active | closed | cleared
+                'first_seen': getattr(conn, 'first_seen', now),
+                'last_seen': now,
+                'ended': None,
+                'bytes_sent': 0,
+                'bytes_received': 0,
+                'traffic_measured': False,
+            }
+        }
+        self._next_id += 1
+        self._refresh_alert(alert, conn, now)
+        return alert
+
+    def _refresh_alert(self, alert: dict, conn, now: float) -> None:
+        """Keep an open alert current with its still-flagged connection"""
+        details = alert['details']
+        details['last_seen'] = now
+        details['bytes_sent'] = getattr(conn, 'bytes_sent', 0)
+        details['bytes_received'] = getattr(conn, 'bytes_received', 0)
+        details['traffic_measured'] = bool(getattr(conn, 'traffic_measured', False))
+        if conn.threat_level > details['threat_level']:
+            # Escalation (e.g. data volume rule, or a malicious IP added later)
+            details['threat_level'] = conn.threat_level
+            alert['level'] = 'warning' if conn.threat_level == 1 else 'critical'
+        known = {rule['name'] for rule in details['rules']}
+        for rule in self._rules_of(conn):
+            if rule['name'] not in known:
+                details['rules'].append(rule)
+        details['notes'] = "Triggered rules: " + ", ".join(r['name'] for r in details['rules']) \
+            if details['rules'] else conn.notes
+
     def check_connections(self, connections: Dict) -> List[dict]:
         """
         Analyze all connections (sets suspicious/threat_level/notes on each)
@@ -412,49 +482,36 @@ class SecurityMonitor:
         results = self.threat_intel.batch_analyze(connections)
 
         alerts = []
+        flagged = set()
         for conn in results.get('suspicious', []) + results.get('malicious', []):
-            if self._is_already_alerted(conn, now):
-                continue
             key = getattr(conn, 'key', None)
-            alert = {
-                'timestamp': now,
-                'level': 'warning' if conn.threat_level == 1 else 'critical',
-                'message': f"Suspicious connection: {conn.process_name}[{conn.pid}] -> {conn.rip}:{conn.rp}",
-                'details': {
-                    'process': conn.process_name,
-                    'pid': conn.pid,
-                    'remote_ip': conn.rip,
-                    'remote_port': conn.rp,
-                    'local_ip': conn.lip,
-                    'local_port': conn.lp,
-                    'threat_level': conn.threat_level,
-                    'notes': conn.notes,
-                    'connection_key': list(key) if key is not None else None
-                }
-            }
+            flagged.add(key)
+            alert = self._open_alerts.get(key) if key is not None else None
+            if alert is not None:
+                self._refresh_alert(alert, conn, now)
+                continue
+            alert = self._new_alert(conn, now)
             if key is not None:
-                self._alerted[key] = now
+                self._open_alerts[key] = alert
             self.alert_history.append(alert)
             alerts.append(alert)
+
+        # Alerts whose connection is gone or no longer flagged have ended
+        for key in [k for k in self._open_alerts if k not in flagged]:
+            details = self._open_alerts.pop(key)['details']
+            details['state'] = 'cleared' if key in connections else 'closed'
+            details['ended'] = now
 
         # Bound memory use on long runs
         if len(self.alert_history) > self.MAX_ALERT_HISTORY:
             del self.alert_history[:-self.MAX_ALERT_HISTORY]
-        for key in [k for k, ts in self._alerted.items()
-                    if now - ts >= self.REALERT_SECONDS and k not in connections]:
-            del self._alerted[key]
 
         self.log_alerts(alerts)
         return alerts
 
     def _is_already_alerted(self, conn, now: float = None) -> bool:
-        """Check if this connection has been alerted within the last 5 minutes"""
-        key = getattr(conn, 'key', None)
-        if key is None:
-            return False
-        last = self._alerted.get(key)
-        now = time.time() if now is None else now
-        return last is not None and now - last < self.REALERT_SECONDS
+        """Check if this connection currently has an open alert"""
+        return getattr(conn, 'key', None) in self._open_alerts
 
     def log_alerts(self, alerts: List[dict]) -> None:
         """Log security alerts"""

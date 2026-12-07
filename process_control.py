@@ -32,6 +32,41 @@ class ProcessTarget:
         return f"{self.name} (PID {self.pid})"
 
 
+def describe_process(pid: int) -> dict:
+    """
+    Context about a process for alerts: who runs what, started by whom.
+    Never raises; fields that cannot be read are None.
+    """
+    info = {'user': None, 'exe': None, 'cmdline': None, 'cwd': None, 'started': None,
+            'parent_pid': None, 'parent_name': None}
+    if not pid or pid <= 0:
+        return info
+    try:
+        process = psutil.Process(pid)
+    except psutil.Error:
+        return info
+
+    def read(getter):
+        try:
+            return getter()
+        except (psutil.Error, OSError, KeyError):
+            return None
+
+    info['user'] = read(process.username)
+    info['exe'] = read(process.exe) or None
+    cmdline = read(process.cmdline)
+    if cmdline:
+        text = ' '.join(cmdline)
+        info['cmdline'] = text if len(text) <= 500 else text[:499] + '…'
+    info['cwd'] = read(process.cwd) or None
+    info['started'] = read(process.create_time)
+    parent = read(process.parent)
+    if parent is not None:
+        info['parent_pid'] = parent.pid
+        info['parent_name'] = read(parent.name)
+    return info
+
+
 def resolve_target(pid: int, connection_first_seen: Optional[float] = None) -> ProcessTarget:
     """
     Look up the process that owns a connection. Raises ProcessControlError if

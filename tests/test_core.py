@@ -517,3 +517,81 @@ def test_process_control_guards():
         if proc.poll() is None:
             proc.kill()
         proc.wait()
+
+
+def test_alert_lifecycle_and_context(tmp_path):
+    calls = []
+
+    def inspector(pid):
+        calls.append(pid)
+        return {'user': 'bob', 'exe': '/bin/nc', 'cmdline': 'nc host 4444', 'cwd': '/',
+                'started': 1700000000.0, 'parent_pid': 1, 'parent_name': 'init'}
+
+    monitor = SecurityMonitor(quiet=True, process_inspector=inspector)
+
+    def poll(*conns):
+        return monitor.check_connections({c.key: c for c in conns})
+
+    first = make_conn(name="nc", rp=4444)
+    first.update_traffic(10, 20)
+    (alert,) = poll(first)
+    details = alert['details']
+    assert alert['id'] == 1 and alert['level'] == 'warning'
+    assert "Suspicious port" in alert['message']
+    assert details['rules'] == [{'name': 'Suspicious port',
+                                 'description': 'Connection to potentially suspicious port',
+                                 'threat_level': 1}]
+    assert details['process_info']['user'] == 'bob' and details['process_info']['parent_name'] == 'init'
+    assert (details['state'], details['ended']) == ('active', None)
+    assert (details['bytes_sent'], details['bytes_received'], details['traffic_measured']) == (10, 20, True)
+    assert details['protocol'] == 'tcp' and details['direction'] == 'out'
+
+    # Still flagged: same alert, updated; the process is not inspected again
+    again = make_conn(name="nc", rp=4444)
+    again.update_traffic(500, 600)
+    assert poll(again) == []
+    assert len(monitor.alert_history) == 1 and calls == [100]
+    assert (details['bytes_sent'], details['bytes_received']) == (500, 600)
+    assert details['last_seen'] >= details['first_seen']
+
+    # Escalation: the remote address becomes known as malicious
+    monitor.threat_intel.known_malicious_ips.add(first.rip)
+    assert poll(make_conn(name="nc", rp=4444)) == []
+    assert alert['level'] == 'critical' and details['threat_level'] == 2
+    assert [r['name'] for r in details['rules']] == ['Suspicious port', 'Known malicious IP']
+
+    # No longer flagged while the connection is still there: cleared
+    monitor.threat_intel.known_malicious_ips.clear()
+    monitor.threat_intel.trusted_processes.add("nc")
+    assert poll(make_conn(name="nc", rp=4444)) == []
+    assert details['state'] == 'cleared' and details['ended'] is not None
+
+    # Flagged again later: a new alert; then the connection disappears: closed
+    monitor.threat_intel.trusted_processes.clear()
+    (second,) = poll(make_conn(name="nc", rp=4444))
+    assert second['id'] == 2 and len(monitor.alert_history) == 2
+    poll()
+    assert second['details']['state'] == 'closed'
+
+    # Export keeps the context and stays loadable
+    import yaml
+    for fmt in ("json", "yaml"):
+        path = tmp_path / f"alerts.{fmt}"
+        assert export_alerts(monitor.alert_history, str(path), fmt) == 2
+        loaded = json.loads(path.read_text()) if fmt == "json" else yaml.safe_load(path.read_text())
+        assert loaded[0]['details']['process_info']['cmdline'] == 'nc host 4444'
+        assert loaded[0]['details']['rules'][1]['name'] == 'Known malicious IP'
+        assert loaded[0]['details']['process_info']['started'].startswith("20")
+        assert loaded[1]['details']['state'] == 'closed' and loaded[1]['details']['ended'].startswith("20")
+    assert alert['details']['process_info']['started'] == 1700000000.0     # export did not mutate
+
+
+def test_describe_process():
+    import os
+    from process_control import describe_process
+    info = describe_process(os.getpid())
+    assert info['user'] and info['exe'] and "pytest" in info['cmdline']
+    assert info['parent_pid'] == os.getppid() and info['started'] > 0
+    empty = describe_process(0)
+    assert set(empty) == set(info) and all(v is None for v in empty.values())
+    assert all(v is None for v in describe_process(2**22 + 12345).values())

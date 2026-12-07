@@ -93,6 +93,9 @@ work without activating it first. Run it as root to see the connections of all u
 | `s` | Cycle sort order: status, process, in, out, remote port |
 | `t` | Switch the traffic columns between totals and bytes per second |
 | `e` | Export the connections currently shown to `wtfcalls-export-<time>.json` |
+| `a` | Alert history: every flagged connection with time, rules, process (user, executable, command line, parent), traffic and whether it is still open; `Enter` shows one in full |
+| `PgUp` / `PgDn` | Move 10 rows |
+| `Home` / `End` | First / last row |
 | `k` | Terminate the process of the selected connection: asks first, then `y` = SIGTERM, `K` = SIGKILL |
 | `Space` | Freeze / unfreeze the display |
 | `r` | Refresh now (also unfreezes) |

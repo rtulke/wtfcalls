@@ -48,6 +48,16 @@ Sleep 1s
 Ctrl+L
 Sleep 2s
 
+# Alert history with full context of the malicious connection
+Type "a"
+Sleep 3s
+Enter
+Sleep 5s
+Escape
+Sleep 1s
+Escape
+Sleep 1s
+
 # Traffic per second, sorted by incoming rate
 Type "t"
 Sleep 2s

@@ -74,6 +74,10 @@ def export_connections(connections: Dict, filename: str, format: str = 'csv') ->
     return len(data)
 
 
+def _format_time(timestamp: float) -> str:
+    return time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(timestamp))
+
+
 def alert_format_for(filename: str) -> str:
     """Alert export format derived from the file extension (default: json)"""
     return 'yaml' if filename.lower().endswith(('.yaml', '.yml')) else 'json'
@@ -89,10 +93,20 @@ def export_alerts(alerts: List[dict], filename: str, format: str = 'json') -> in
     formatted = []
     for alert in alerts:
         item = dict(alert)
-        item['timestamp'] = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(alert['timestamp']))
+        item['timestamp'] = _format_time(alert['timestamp'])
         details = dict(item.get('details') or {})
         if details.get('connection_key') is not None:
             details['connection_key'] = list(details['connection_key'])
+        for field in ('first_seen', 'last_seen', 'ended'):
+            if details.get(field) is not None:
+                details[field] = _format_time(details[field])
+        if isinstance(details.get('process_info'), dict):
+            info = dict(details['process_info'])
+            if info.get('started') is not None:
+                info['started'] = _format_time(info['started'])
+            details['process_info'] = info
+        if details.get('rules') is not None:
+            details['rules'] = [dict(rule) for rule in details['rules']]
         item['details'] = details
         formatted.append(item)
 

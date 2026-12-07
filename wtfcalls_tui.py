@@ -22,7 +22,8 @@ from textual.widgets.option_list import Option
 
 from dns_resolver import DNSResolver
 from filters import ConnectionFilter, security_label
-from process_control import ProcessControlError, ProcessTarget, resolve_target, signal_target
+from process_control import (ProcessControlError, ProcessTarget, describe_process,
+                             resolve_target, signal_target)
 from tracker import STATUS_CLOSED, STATUS_NEW, ConnectionTracker
 from utils import ExportError, export_connections
 
@@ -322,11 +323,12 @@ class DetailModal(ModalScreen):
         Binding("q", "close", "Close", show=False),
     ]
 
-    def __init__(self, conn, status: str, hostname: str = ""):
+    def __init__(self, conn, status: str, hostname: str = "", process_info: Optional[dict] = None):
         super().__init__()
         self.conn = conn
         self.status = status
         self.hostname = hostname
+        self.process_info = process_info or {}
 
     def details(self) -> Text:
         conn = self.conn
@@ -338,6 +340,12 @@ class DetailModal(ModalScreen):
             text.append(f"{value}\n", style=value_style)
 
         line("Process", f"{conn.process_name} (PID {conn.pid or 'unknown'})")
+        info = self.process_info
+        for name, field in (("User", 'user'), ("Executable", 'exe'), ("Command", 'cmdline')):
+            if info.get(field):
+                line(name, info[field])
+        if info.get('parent_pid'):
+            line("Parent", f"{info.get('parent_name') or 'unknown'} (PID {info['parent_pid']})")
         line("Protocol", getattr(conn, 'proto', 'tcp').upper())
         line("Local", f"{conn.lip} port {conn.lp}")
         line("Remote", f"{conn.rip} port {conn.rp}")
@@ -565,6 +573,224 @@ class ConnectionTable(KeyedTable):
         return True
 
 
+ALERT_COLUMNS = (
+    ("time", "Time", 8),
+    ("level", "Level", 10),
+    ("program", "Program", 18),
+    ("pid", "PID", 7),
+    ("remote", "Remote", 34),
+    ("rules", "Rules", 34),
+    ("seen", "Seen", 9),
+    ("state", "State", 7),
+)
+ALERT_LEVELS = {'critical': ("Malicious", "bold red"), 'warning': ("Suspicious", "yellow")}
+ALERT_STATES = {
+    'active': "connection is still open",
+    'closed': "connection closed",
+    'cleared': "connection still open but no longer flagged",
+}
+
+
+def _clock(timestamp) -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(timestamp)) if timestamp else "unknown"
+
+
+def alert_details_text(alert: dict, hostname: str = "") -> Text:
+    """Everything recorded about an alert, for the alert detail dialog"""
+    details = alert.get('details') or {}
+    info = details.get('process_info') or {}
+    label, style = ALERT_LEVELS.get(alert.get('level'), ("Suspicious", "yellow"))
+    text = Text()
+
+    def heading(title: str) -> None:
+        text.append(f"{title}\n", style="bold underline")
+
+    def line(name: str, value, value_style: str = "") -> None:
+        text.append(f"  {name:<12}", style="bold")
+        text.append(f"{value if value not in (None, '') else 'unknown'}\n", style=value_style)
+
+    heading(f"Alert #{alert.get('id', '?')}")
+    line("Raised", _clock(alert.get('timestamp')))
+    line("Level", f"{label} (threat level {details.get('threat_level', '?')})", style)
+    state = details.get('state', 'active')
+    line("State", f"{state}: {ALERT_STATES.get(state, '')}")
+    for rule in details.get('rules') or []:
+        text.append("  Rule        ", style="bold")
+        text.append(rule.get('name', ''), style="bold")
+        if rule.get('description'):
+            text.append(f": {rule['description']}")
+        text.append(f" (level {rule.get('threat_level', '?')})\n")
+    if not details.get('rules') and details.get('notes'):
+        line("Reason", details['notes'])
+
+    text.append("\n")
+    heading("Process")
+    line("Name", f"{details.get('process')} (PID {details.get('pid') or 'unknown'})")
+    line("User", info.get('user'))
+    line("Executable", info.get('exe'))
+    line("Command", info.get('cmdline'))
+    line("Directory", info.get('cwd'))
+    line("Started", _clock(info.get('started')) if info.get('started') else None)
+    if info.get('parent_pid'):
+        line("Parent", f"{info.get('parent_name') or 'unknown'} (PID {info['parent_pid']})")
+    else:
+        line("Parent", None)
+
+    text.append("\n")
+    heading("Connection")
+    line("Protocol", str(details.get('protocol', 'tcp')).upper())
+    line("Direction", "inbound" if details.get('direction') == "in" else "outbound")
+    line("Local", f"{details.get('local_ip')} port {details.get('local_port')}")
+    line("Remote", f"{details.get('remote_ip')} port {details.get('remote_port')}")
+    if hostname and hostname != details.get('remote_ip'):
+        line("Hostname", hostname)
+    first, last = details.get('first_seen'), details.get('last_seen')
+    line("First seen", _clock(first))
+    line("Last seen", _clock(last) + (f"  ({format_duration(last - first)} observed)"
+                                      if first and last else ""))
+    if details.get('ended'):
+        line("Ended", _clock(details['ended']))
+    if details.get('traffic_measured'):
+        line("Received", format_bytes(details.get('bytes_received', 0)))
+        line("Sent", format_bytes(details.get('bytes_sent', 0)))
+    else:
+        line("Traffic", "no byte counters available for this socket")
+
+    text.append("\nEsc / Enter to close", style="dim")
+    return text
+
+
+class TextModal(ModalScreen):
+    """Scrollable read-only text dialog; Esc, Enter or q closes it"""
+
+    CSS = """
+    TextModal {
+        align: center middle;
+    }
+
+    #text_dialog {
+        width: 100;
+        max-width: 100%;
+        height: auto;
+        max-height: 100%;
+        border: solid $accent;
+        background: $surface;
+        padding: 0 1;
+        overflow-y: auto;
+    }
+    """
+
+    BINDINGS = [
+        Binding("escape", "close", "Close"),
+        Binding("enter", "close", "Close", show=False),
+        Binding("q", "close", "Close", show=False),
+    ]
+
+    def __init__(self, text: Text):
+        super().__init__()
+        self.text = text
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="text_dialog"):
+            yield Static(self.text, id="text_body")
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+
+class AlertsScreen(ModalScreen):
+    """History of security alerts, newest first. Enter shows an alert in full."""
+
+    CSS = """
+    AlertsScreen {
+        align: center middle;
+    }
+
+    #alerts_dialog {
+        width: 100%;
+        height: 100%;
+        border: solid $warning;
+        background: $surface;
+    }
+
+    #alerts_title {
+        padding: 0 1;
+        text-style: bold;
+    }
+
+    #alerts_table {
+        height: 1fr;
+    }
+    """
+
+    BINDINGS = [
+        Binding("escape", "close", "Close"),
+        Binding("a", "close", "Close", show=False),
+        Binding("q", "close", "Close", show=False),
+    ]
+
+    def __init__(self, get_alerts, resolve):
+        super().__init__()
+        self.get_alerts = get_alerts      # () -> list of alert dicts
+        self.resolve = resolve            # ip -> hostname
+        self._alerts = {}
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="alerts_dialog"):
+            yield Static(Text("Security alerts"), id="alerts_title")
+            yield KeyedTable(id="alerts_table")
+
+    def on_mount(self) -> None:
+        table = self.query_one("#alerts_table", KeyedTable)
+        table.set_columns(ALERT_COLUMNS)
+        table.focus()
+        self.refresh_alerts()
+        self.set_interval(1.0, self.refresh_alerts)
+
+    def refresh_alerts(self) -> None:
+        alerts = list(self.get_alerts())
+        alerts.sort(key=lambda alert: (alert.get('timestamp', 0), alert.get('id', 0)), reverse=True)
+        self._alerts = {str(alert.get('id')): alert for alert in alerts}
+
+        rows = []
+        for alert in alerts:
+            details = alert.get('details') or {}
+            state = details.get('state', 'active')
+            base = "" if state == 'active' else "dim"
+            label, style = ALERT_LEVELS.get(alert.get('level'), ("Suspicious", "yellow"))
+            host = self.resolve(details.get('remote_ip') or "")
+            rules = ", ".join(rule.get('name', '') for rule in details.get('rules') or []) \
+                or details.get('notes', '')
+            first, last = details.get('first_seen'), details.get('last_seen')
+            rows.append((str(alert.get('id')), (
+                Text(time.strftime("%H:%M:%S", time.localtime(alert.get('timestamp', 0))), style=base),
+                Text(label, style=(style + " " + base).strip()),
+                Text(fit(str(details.get('process') or ''), 18), style=base),
+                Text(str(details.get('pid') or "-"), style=base),
+                Text(fit(f"{host}:{details.get('remote_port')}", 34), style=base),
+                Text(fit(rules, 34), style=base),
+                Text(format_duration(last - first) if first and last else "-", style=base),
+                Text(state, style=base),
+            )))
+        self.query_one("#alerts_table", KeyedTable).update_rows(rows)
+
+        active = sum(1 for a in alerts if (a.get('details') or {}).get('state') == 'active')
+        title = (f"Security alerts: {len(alerts)} total, {active} active"
+                 "   (Enter = details, Esc = close)") if alerts else \
+            "Security alerts: none so far   (Esc = close)"
+        self.query_one("#alerts_title", Static).update(Text(title))
+
+    def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
+        event.stop()
+        alert = self._alerts.get(event.row_key.value)
+        if alert is not None:
+            host = self.resolve((alert.get('details') or {}).get('remote_ip') or "")
+            self.app.push_screen(TextModal(alert_details_text(alert, host)))
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+
 class DebugDisplay(Static):
     """Shows the most recent debug messages (--debug)"""
 
@@ -638,6 +864,7 @@ class WTFCallsApp(App):
         Binding("t", "toggle_rates", "Total/Rate"),
         Binding("e", "export", "Export"),
         Binding("k", "kill_process", "Kill"),
+        Binding("a", "show_alerts", "Alerts"),
     ]
 
     def __init__(self, config: dict, tracker: Optional[ConnectionTracker] = None,
@@ -750,6 +977,10 @@ class WTFCallsApp(App):
         self._counts = (view.active, view.new, view.closed, view.suspicious)
         self._render_status()
 
+    def _alert_history(self) -> list:
+        monitor = self.tracker.security_monitor
+        return monitor.alert_history if monitor is not None else []
+
     def _sort_key(self):
         key = SORT_MODES[self.sort_mode][1]
         if key == "traffic_in":
@@ -769,6 +1000,9 @@ class WTFCallsApp(App):
         parts = [f"Active: {active}", f"New: {new}", f"Closed: {closed}"]
         if suspicious:
             parts.append(f"Suspicious: {suspicious}")
+        alerts = len(self._alert_history())
+        if alerts:
+            parts.append(f"Alerts: {alerts}")
         traffic = self.tracker.traffic_monitor
         if traffic is None or not getattr(traffic, 'available', False):
             parts.append("Traffic: n/a")
@@ -912,7 +1146,10 @@ class WTFCallsApp(App):
         row = self._rows.get(event.row_key.value)
         if row is None or len(self.screen_stack) > 1:
             return  # unknown row, or a dialog is already open
-        self.push_screen(DetailModal(row.conn, row.status, self.dns_resolver.resolve(row.conn.rip)))
+        # Process context only for real, still existing processes
+        info = describe_process(row.conn.pid) if self.allow_kill and row.status != STATUS_CLOSED else {}
+        self.push_screen(DetailModal(row.conn, row.status,
+                                     self.dns_resolver.resolve(row.conn.rip), info))
 
     def action_kill_process(self) -> None:
         """Ask for confirmation, then signal the process of the selected connection"""
@@ -947,3 +1184,9 @@ class WTFCallsApp(App):
             self.flash(f"Sent {sent} to {target.describe()}", 5.0)
 
         self.push_screen(KillModal(target, count), on_choice)
+
+    def action_show_alerts(self) -> None:
+        """Open the alert history"""
+        if len(self.screen_stack) > 1:
+            return
+        self.push_screen(AlertsScreen(self._alert_history, self.dns_resolver.resolve))

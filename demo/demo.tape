@@ -70,6 +70,26 @@ Sleep 1s
 Enter
 Sleep 4s
 
+# Traffic chart of everything: last minute, incoming only, both again
+Type "c"
+Sleep 2s
+Left
+Sleep 4s
+Type "m"
+Sleep 2s
+Type "b"
+Sleep 2s
+Escape
+Sleep 1s
+
+# Traffic chart of the process in the first row
+Type "p"
+Sleep 1s
+Left
+Sleep 4s
+Escape
+Sleep 1s
+
 # Freeze and resume
 Space
 Sleep 3s

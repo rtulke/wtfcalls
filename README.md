@@ -123,7 +123,8 @@ current value (`Refresh: auto 0.5s`). For a fixed interval start with `-p SEC` (
 
 ### Traffic charts
 
-`c` shows incoming traffic above and outgoing traffic below a common zero line, `p` the same for
+`c` shows incoming traffic above and outgoing traffic below a common zero line (each half with
+its own scale), `p` the same for
 the process of the selected row (in the grouped view: the selected process).
 
 | Key | Action |

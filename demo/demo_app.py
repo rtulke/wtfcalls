@@ -9,6 +9,7 @@ anybody's real network traffic. All addresses are documentation ranges
 
     python3 demo/demo_app.py
 """
+import math
 import os
 import sys
 import time
@@ -110,9 +111,10 @@ class DemoTraffic(TrafficMonitor):
                 continue
             # Connections present at start already carry some history
             age = now - begin + (120 + 37 * index if begin == 0 else 0)
-            # A slow wave so that the rates are not perfectly constant
-            wave = 1 + 0.35 * ((int(now) + index) % 5 - 2) / 2
-            stats[(lip, lp, rip, rp)] = (int(out * age * wave), int(inc * age * wave))
+            # A slow wave so that the rates are not constant; the counters
+            # themselves only ever grow (rate = 1 + 0.6 * cos(...) > 0)
+            swing = 0.6 * 4 * (math.sin(age / 4 + index) - math.sin(index))
+            stats[(lip, lp, rip, rp)] = (int(out * (age + swing)), int(inc * (age + swing)))
         return stats
 
 

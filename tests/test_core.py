@@ -881,7 +881,7 @@ def test_render_chart():
         assert all(not line[10:38].strip("─ ") for line in lines[:-1])
 
     both = render_chart(points, 70, 16, "both", end=1_700_000_000, seconds=60).plain.split("\n")
-    assert "300.0K/s" in both[0] and "300.0K/s" in both[-2]       # one scale for both halves
+    assert "300.0K/s" in both[0] and "60.0K/s" in both[-2]        # each half has its own scale
     assert render_chart([], 70, 16).plain.count("no traffic recorded yet") == 1
     assert "too small" in render_chart(points, 12, 3).plain
     # More or fewer points than columns: still exactly the requested size

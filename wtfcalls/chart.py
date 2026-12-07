@@ -28,8 +28,8 @@ MIN_HEIGHT = 5
 MIN_SCALE = 1024.0   # the y axis never ends below 1 K/s, so idle noise stays small
 
 # (colour next to the zero line, colour at the top of the scale)
-IN_COLORS = ("#1f7a3a", "#56d364")
-OUT_COLORS = ("#1f5fa8", "#79c0ff")
+IN_COLORS = ("#2ea043", "#7ee787")
+OUT_COLORS = ("#388bfd", "#a5d6ff")
 IN_STYLE, OUT_STYLE = IN_COLORS[1], OUT_COLORS[1]
 
 # Braille dot masks for 0..4 dots, filled from the bottom / from the top of a cell
@@ -150,8 +150,8 @@ def render_chart(points: Sequence[Point], width: int, height: int, mode: str = "
     """
     Draw the points (oldest first, (sent, received) rates or None) into a
     width x height character area: bars for incoming traffic above the zero
-    line and for outgoing traffic below it (mode "both"), or one of the two
-    over the full height. `end` is the time of the newest point.
+    line and for outgoing traffic below it, each with its own scale (mode
+    "both"), or one of the two over the full height. `end` is the time of the newest point.
     """
     if width < MIN_WIDTH or height < MIN_HEIGHT:
         return Text("(window too small for the chart)", style="dim")
@@ -164,12 +164,13 @@ def render_chart(points: Sequence[Point], width: int, height: int, mode: str = "
 
     received = [None if p is None else p[1] for p in points]
     sent = [None if p is None else p[0] for p in points]
-    shown = {"both": received + sent, "in": received, "out": sent}[mode]
-    scale = nice_ceiling(max((v for v in shown if v), default=0.0))
-    top, half = fmt(scale) + "/s", fmt(scale / 2) + "/s"
 
-    def labelled(lines: List[Text], downward: bool) -> List[Text]:
+    def scale_of(values) -> float:
+        return nice_ceiling(max((v for v in values if v), default=0.0))
+
+    def labelled(lines: List[Text], downward: bool, scale: float) -> List[Text]:
         """Put the y axis in front of the bar lines"""
+        top, half = fmt(scale) + "/s", fmt(scale / 2) + "/s"
         count = len(lines)
         labels = {(count - 1) if downward else 0: top}
         if count >= 4:
@@ -185,14 +186,19 @@ def render_chart(points: Sequence[Point], width: int, height: int, mode: str = "
     lines: List[Text] = []
     if mode == "both":
         in_rows = (plot_rows + 1) // 2
-        lines += labelled(_bar_rows(received, in_rows, scale, IN_COLORS), False)
+        # Each half has its own scale: one direction is usually much smaller than the other
+        scale = scale_of(received)
+        lines += labelled(_bar_rows(received, in_rows, scale, IN_COLORS), False, scale)
         axis = _gutter("0", "┼")
         axis.append("─" * plot_width, style="dim")
         lines.append(axis)
-        lines += labelled(_bar_rows(sent, plot_rows - in_rows, scale, OUT_COLORS, downward=True), True)
+        scale = scale_of(sent)
+        lines += labelled(_bar_rows(sent, plot_rows - in_rows, scale, OUT_COLORS, downward=True),
+                          True, scale)
     else:
         values, colors = (received, IN_COLORS) if mode == "in" else (sent, OUT_COLORS)
-        lines += labelled(_bar_rows(values, plot_rows, scale, colors), False)
+        scale = scale_of(values)
+        lines += labelled(_bar_rows(values, plot_rows, scale, colors), False, scale)
         axis = _gutter("0", "┼")
         axis.append("─" * plot_width, style="dim")
         lines.append(axis)

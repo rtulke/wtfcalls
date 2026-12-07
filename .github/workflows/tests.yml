@@ -12,9 +12,13 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
-        python: ["3.9", "3.13"]
+        python: ["3.10", "3.13"]
         textual: [""]
         include:
+          # Oldest supported Python (not offered on current Ubuntu runners)
+          - os: macos-latest
+            python: "3.9"
+            textual: ""
           # Oldest supported Textual
           - os: ubuntu-latest
             python: "3.12"
@@ -32,12 +36,13 @@ jobs:
       - name: Tests
         run: python -m pytest tests -v
       - name: Export smoke test
+        if: always()
         run: |
           python wtfcalls.py -e json -o connections.json
           python wtfcalls.py -a alerts.json
           python -c "import json; c = json.load(open('connections.json')); print(len(c), 'connections'); print(sum(x['traffic_measured'] for x in c), 'with traffic counters')"
       - name: Tool output samples (macOS)
-        if: runner.os == 'macOS'
+        if: always() && runner.os == 'macOS'
         run: |
           echo "--- nettop"; nettop -L 1 -n -x -J bytes_in,bytes_out | head -40 || true
           echo "--- lsof"; lsof +c0 -i -n -P | head -40 || true

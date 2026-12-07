@@ -555,6 +555,12 @@ class ConnectionTable(KeyedTable):
         self._widths: Optional[Tuple[int, int]] = None
         self._column_layout = None
 
+    def on_resize(self, event) -> None:
+        # Widgets reliably get Resize in every Textual version; the App does not
+        handler = getattr(self.app, "table_resized", None)
+        if handler is not None:
+            handler()
+
     def set_layout(self, local: int, remote: int, rates: bool = False) -> bool:
         """(Re)create the columns for the given address column widths and
         traffic mode (totals or bytes/second).
@@ -734,6 +740,7 @@ class AlertsScreen(ModalScreen):
         self.get_alerts = get_alerts      # () -> list of alert dicts
         self.resolve = resolve            # ip -> hostname
         self._alerts = {}
+        self.title_text = ""
 
     def compose(self) -> ComposeResult:
         with Vertical(id="alerts_dialog"):
@@ -778,6 +785,7 @@ class AlertsScreen(ModalScreen):
         title = (f"Security alerts: {len(alerts)} total, {active} active"
                  "   (Enter = details, Esc = close)") if alerts else \
             "Security alerts: none so far   (Esc = close)"
+        self.title_text = title
         self.query_one("#alerts_title", Static).update(Text(title))
 
     def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
@@ -834,6 +842,7 @@ class OpenFilesScreen(ModalScreen):
         super().__init__()
         self.target = target
         self.files = files
+        self.title_text = ""
 
     def compose(self) -> ComposeResult:
         with Vertical(id="files_dialog"):
@@ -857,6 +866,7 @@ class OpenFilesScreen(ModalScreen):
                  f"{len(self.files)}   (r = reload, Esc = close)")
         if note:
             title += f"   {note}"
+        self.title_text = title
         self.query_one("#files_title", Static).update(Text(title))
 
     def action_reload(self) -> None:
@@ -924,6 +934,7 @@ class ListeningScreen(ModalScreen):
     def __init__(self, get_listening):
         super().__init__()
         self.get_listening = get_listening   # () -> tracker.listening_sockets()
+        self.title_text = ""
 
     def compose(self) -> ComposeResult:
         with Vertical(id="listen_dialog"):
@@ -956,9 +967,9 @@ class ListeningScreen(ModalScreen):
         self.query_one("#listen_table", KeyedTable).update_rows(rows)
 
         exposed = sum(1 for entry in entries if entry['exposure'] == 'all')
-        self.query_one("#listen_title", Static).update(Text(
-            f"Listening ports: {len(entries)} sockets, {exposed} reachable on all interfaces"
-            "   (Esc = close)"))
+        self.title_text = (f"Listening ports: {len(entries)} sockets, "
+                           f"{exposed} reachable on all interfaces   (Esc = close)")
+        self.query_one("#listen_title", Static).update(Text(self.title_text))
 
     def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
         event.stop()
@@ -1101,14 +1112,17 @@ class WTFCallsApp(App):
     def on_unmount(self) -> None:
         self.dns_resolver.shutdown()
 
-    def on_resize(self, event) -> None:
+    def table_resized(self) -> None:
+        """Called by the connection table when its width changed"""
         if self._apply_widths():
             self.update_display()
 
     def _apply_widths(self) -> bool:
         if not self.connection_table:
             return False
-        return self.connection_table.set_layout(*address_widths(self.size.width), self.show_rates)
+        # The table spans the full width; before the first layout fall back to the app size
+        width = self.connection_table.size.width or self.size.width
+        return self.connection_table.set_layout(*address_widths(width), self.show_rates)
 
     def debug(self, message: str) -> None:
         if self.debug_display:

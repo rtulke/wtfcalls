@@ -499,7 +499,7 @@ def test_alert_history_screen():
             await pilot.press("a")
             await pilot.pause()
             assert isinstance(app.screen, AlertsScreen)
-            assert "none so far" in str(app.screen.query_one("#alerts_title").renderable)
+            assert "none so far" in app.screen.title_text
             await pilot.press("enter", "escape")
             await pilot.pause()
             assert app.is_running and not isinstance(app.screen, AlertsScreen)
@@ -542,7 +542,7 @@ def test_alert_history_screen():
             await pilot.pause()
             rows = alert_rows()
             assert len(rows) == 2 and {r[7] for r in rows} == {"closed"}
-            assert "2 total, 0 active" in str(app.screen.query_one("#alerts_title").renderable)
+            assert "2 total, 0 active" in app.screen.title_text
 
             # The same connection again is a new alert, not a duplicate of the open one
             collector.specs = [FIREFOX, NC]
@@ -584,7 +584,7 @@ def test_listening_ports_screen():
                 ["TCP", "127.0.0.1", "631", "7", "cupsd", "this machine only", "-"],
             ]
             assert "3 sockets, 2 reachable on all interfaces" in \
-                str(app.screen.query_one("#listen_title").renderable)
+                app.screen.title_text
 
             # Live: a listener goes away
             collector.last_listening = collector.last_listening[:2]
@@ -628,7 +628,7 @@ def test_open_files_screen(tmp_path):
                 await pilot.pause()
                 assert isinstance(app.screen, OpenFilesScreen)
                 assert str(tmp_path / "evidence-one.log") in paths()
-                title = str(app.screen.query_one("#files_title").renderable)
+                title = app.screen.title_text
                 assert f"(PID {os.getpid()})" in title and "r = reload" in title
 
                 # r reloads the snapshot
